@@ -22,7 +22,7 @@ cleanup:
 
 ## Worker task JSON
 
-`uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task` accepts a JSON object. Every required field accepts either a non-empty string or a non-empty list of non-empty strings. The uv lockfile pins the CommonMark parser used by result validation.
+`agent-cluster contract render-task --profile <task-profile>@<version> --spec <file>` accepts a JSON object. Each declarative Task Profile supplies its own JSON Schema, prompt fields, report sections, and report schema.
 
 Required fields:
 
@@ -55,22 +55,16 @@ Example:
 }
 ```
 
-The rendered prompt requires these exact level-two result headings:
+The rendered prompt requires the selected profile's exact ordered level-two result headings. Built-in profiles use:
 
-```markdown
-## Conclusion
-## Evidence
-## Changes
-## Validation
-## Risks and unknowns
-## Recommended next step
-## Decision needed
-## Artifacts
-```
+- `explore@1.0.0`: Conclusion, Evidence, Validation, Unknowns, Recommended next step, Decision needed, Artifacts.
+- `implement@1.0.0`: Summary, Changes, Validation, Risks, Decision needed, Artifacts.
+- `review@1.0.0`: Conclusion, Findings, Validation, Residual risks, Decision needed, Artifacts.
+- `experiment@1.0.0`: Conclusion, Method, Observations, Interpretation, Risks, Decision needed, Artifacts.
 
 Write `None` when a section does not apply. Do not omit it.
 
-Result validation parses Markdown with `markdown-it-py` in CommonMark mode. It accepts only top-level ATX `##` headings, ignores headings inside fenced code blocks or block quotes, and rejects Setext headings, missing or duplicate sections, extra level-two sections, wrong order, and empty bodies.
+Result validation parses Markdown with `markdown-it-py` in CommonMark mode. It accepts only the selected Task Profile's top-level ATX `##` headings, ignores headings inside fenced code blocks or block quotes, and rejects Setext headings, missing or duplicate sections, extra level-two sections, wrong order, and empty bodies. Code fences and arbitrary punctuation are not the transport protocol. When the transcript includes an echoed task template, Agent Cluster uses parsed heading boundaries to select the newest complete report candidate and removes known terminal presentation chrome before JSON normalization.
 
 ## Herdr transport boundary
 

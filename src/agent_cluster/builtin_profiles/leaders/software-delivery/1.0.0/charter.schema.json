@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "outcome",
+    "non_goals",
+    "principles",
+    "invariants",
+    "decision_rights",
+    "success",
+    "stop_conditions",
+    "cleanup"
+  ],
+  "properties": {
+    "outcome": {"type": "string", "minLength": 1},
+    "non_goals": {"$ref": "#/$defs/text_list"},
+    "principles": {"$ref": "#/$defs/text_list"},
+    "invariants": {"$ref": "#/$defs/text_list"},
+    "decision_rights": {
+      "type": "object",
+      "required": ["leader_can", "human_must_decide"],
+      "properties": {
+        "leader_can": {"$ref": "#/$defs/text_list"},
+        "human_must_decide": {"$ref": "#/$defs/text_list"}
+      },
+      "additionalProperties": false
+    },
+    "success": {"$ref": "#/$defs/text_list"},
+    "stop_conditions": {"$ref": "#/$defs/text_list"},
+    "cleanup": {
+      "type": "object",
+      "required": ["worker_panes", "temporary_outputs", "worktrees"],
+      "properties": {
+        "worker_panes": {
+          "enum": ["close_after_test", "close_on_success", "retain_for_takeover"]
+        },
+        "temporary_outputs": {"type": "string", "minLength": 1},
+        "worktrees": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "text_list": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    }
+  }
+}

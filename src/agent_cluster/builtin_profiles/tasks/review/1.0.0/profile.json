@@ -1,0 +1,7 @@
+{
+  "kind": "task", "id": "review", "version": "1.0.0", "description": "Independent read-only review.",
+  "task_schema": "task.schema.json", "report_schema": "report.schema.json", "prompt_intro": "Review the assigned artifact without modifying it.",
+  "result_instructions": "Return every exact level-two section below. Include only source-backed actionable findings and write `None` when absent.",
+  "task_fields": [{"key": "role", "label": "Role"}, {"key": "goal", "label": "Goal"}, {"key": "scope", "label": "Scope"}, {"key": "forbidden", "label": "Forbidden actions"}, {"key": "inputs", "label": "Inputs"}, {"key": "context", "label": "Context"}, {"key": "deliverable", "label": "Expected deliverable"}, {"key": "acceptance", "label": "Acceptance"}, {"key": "stop_and_report", "label": "Stop and report when"}],
+  "report_sections": [{"key": "conclusion", "heading": "Conclusion"}, {"key": "findings", "heading": "Findings"}, {"key": "validation", "heading": "Validation"}, {"key": "residual_risks", "heading": "Residual risks"}, {"key": "decision_needed", "heading": "Decision needed"}, {"key": "artifacts", "heading": "Artifacts"}], "decision_section": "decision_needed"
+}

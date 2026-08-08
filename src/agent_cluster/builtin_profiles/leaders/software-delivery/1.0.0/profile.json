@@ -1,0 +1,21 @@
+{
+  "kind": "leader",
+  "id": "software-delivery",
+  "version": "1.0.0",
+  "description": "Coordinate bounded software exploration, implementation, review, and experiments through Herdr.",
+  "charter_schema": "charter.schema.json",
+  "allowed_tasks": [
+    "explore@1.0.0",
+    "implement@1.0.0",
+    "review@1.0.0",
+    "experiment@1.0.0"
+  ],
+  "decision_rights": {
+    "leader_can": ["local", "reversible", "testable"],
+    "human_must_decide": ["direction", "principle conflicts", "irreversible actions", "external actions"]
+  },
+  "message_policy": {
+    "automatic_ack_kinds": ["worker_started", "worker_working", "cleanup_completed"],
+    "explicit_ack_kinds": ["human_decision_required"]
+  }
+}

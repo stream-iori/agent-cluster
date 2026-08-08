@@ -36,12 +36,12 @@ class ContractTests(unittest.TestCase):
     def test_render_task_rejects_missing_field(self):
         invalid = dict(VALID_SPEC)
         del invalid["acceptance"]
-        with self.assertRaisesRegex(contracts.ContractError, "missing required.*acceptance"):
+        with self.assertRaisesRegex(contracts.ContractError, "acceptance.*required"):
             contracts.render_task(invalid)
 
     def test_render_task_rejects_unknown_field(self):
         invalid = dict(VALID_SPEC, expected_answer="leaked")
-        with self.assertRaisesRegex(contracts.ContractError, "unknown task fields"):
+        with self.assertRaisesRegex(contracts.ContractError, "Additional properties"):
             contracts.render_task(invalid)
 
     def test_validate_complete_result(self):
@@ -122,7 +122,7 @@ class ContractTests(unittest.TestCase):
             prompt = io.StringIO()
             with redirect_stdout(prompt):
                 self.assertEqual(contracts.main(["render-task", "--spec", str(spec_path)]), 0)
-            self.assertIn("Work under this bounded task contract", prompt.getvalue())
+            self.assertIn("Explore this bounded question", prompt.getvalue())
 
             result_path = Path(directory) / "result.md"
             result_path.write_text(complete_result(), encoding="utf-8")

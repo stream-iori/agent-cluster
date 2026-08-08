@@ -1,0 +1,5 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["goal", "scope", "forbidden", "inputs", "deliverable", "acceptance", "stop_and_report"],
+  "properties": {"role": {"$ref": "#/$defs/text"}, "goal": {"$ref": "#/$defs/text"}, "scope": {"$ref": "#/$defs/text"}, "forbidden": {"$ref": "#/$defs/text"}, "inputs": {"$ref": "#/$defs/text"}, "context": {"$ref": "#/$defs/text"}, "deliverable": {"$ref": "#/$defs/text"}, "acceptance": {"$ref": "#/$defs/text"}, "stop_and_report": {"$ref": "#/$defs/text"}}, "additionalProperties": false,
+  "$defs": {"text": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}]}}
+}

@@ -1,0 +1,5 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["report_version", "task_profile", "status", "sections"],
+  "properties": {"report_version": {"const": 1}, "task_profile": {"const": "implement@1.0.0"}, "status": {"const": "completed"},
+    "sections": {"type": "object", "required": ["summary", "changes", "validation", "risks", "decision_needed", "artifacts"], "properties": {"summary": {"type": "string"}, "changes": {"type": "string"}, "validation": {"type": "string"}, "risks": {"type": "string"}, "decision_needed": {"type": "string"}, "artifacts": {"type": "string"}}, "additionalProperties": false}}, "additionalProperties": false
+}

@@ -1,8 +1,0 @@
-[project]
-name = "herdr-leader-skill"
-version = "0.1.0"
-description = "Contract tooling for the Herdr Leader Codex skill"
-requires-python = ">=3.11"
-dependencies = [
-    "markdown-it-py>=4.2.0",
-]

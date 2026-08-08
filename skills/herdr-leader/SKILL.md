@@ -9,7 +9,7 @@ Act as the single cognitive entry point for the human. Treat Herdr as the execut
 
 ## Establish authority
 
-Before controlling Herdr, verify the current pane and learn the installed CLI:
+Before controlling Herdr, verify the current pane and learn the installed CLI. Require the `agent-cluster` companion CLI:
 
 ```bash
 test "${HERDR_ENV:-}" = 1
@@ -17,9 +17,12 @@ herdr --help
 herdr agent
 herdr pane
 herdr api schema
+command -v agent-cluster
 ```
 
 If the environment check fails, explain that this workflow requires running inside Herdr and stop. Treat the installed CLI help and the bundled `herdr` skill as authoritative if syntax differs from the examples below.
+
+Herdr 0.8.0 has lifecycle subscriptions but no Worker inbox endpoint. Agent Cluster therefore treats `events.subscribe` as a wake-up signal, then uses `agent.get` and `agent.read` to reconcile state and collect a result. The structured inbox referenced below is the durable Agent Cluster run inbox, not a Herdr API.
 
 ## Frame before delegating
 
@@ -75,64 +78,58 @@ Do not delegate product direction, value trade-offs, the final definition of an 
 
 For every worker, specify goal, scope, forbidden actions, inputs, deliverable, acceptance, and when to stop and report. Require the standardized result sections.
 
-Use the deterministic helper when a contract is non-trivial. Run it through the skill's locked uv project so Markdown parsing dependencies remain reproducible:
+Use the selected Task Profile to render a deterministic contract:
 
 ```bash
-uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /path/to/task.json
+agent-cluster contract render-task --profile explore@1.0.0 --spec /path/to/task.json
 ```
 
 Read [contracts.md](references/contracts.md) for the JSON format, action-charter template, and role-specific prompt examples.
 
 Do not include conclusions the worker is supposed to discover. Give raw artifacts and the minimum task-local context needed.
 
-## Launch workers through Herdr
+## Launch workers through Agent Cluster
 
-Inspect the current layout and preserve the caller's focus and working directory:
-
-```bash
-herdr pane layout --pane "$HERDR_PANE_ID"
-herdr pane split --current --direction right --cwd "$PWD" --no-focus
-```
-
-Choose `down` instead when the pane is narrow or tall. Parse each returned pane ID from JSON. Create all required panes and start supported agents with unique task-oriented names:
+Create a durable run from the action charter, then dispatch bounded tasks. The runtime records pane ownership before prompting a Worker:
 
 ```bash
-herdr agent start evidence_a --kind codex --pane <pane-id>
+agent-cluster run create --charter /path/to/charter.json --workspace "$PWD" --cleanup-policy close_on_success
+agent-cluster task dispatch <run-id> --task-profile explore@1.0.0 --spec /path/to/task.json --name evidence_a --direction right
 ```
 
-Submit independent prompts with submission-linked waits running concurrently so work actually overlaps. Create a temporary run directory for wait results, launch every submission, and then join every CLI process:
+Choose `down` instead when the pane is narrow or tall. Dispatch all independent tasks before watching so they overlap:
 
 ```bash
-leader_run_dir="$(mktemp -d)"
-herdr agent prompt evidence_a "$(uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-a.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_a.wait.json" &
-leader_pid_a=$!
-herdr agent prompt evidence_b "$(uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-b.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_b.wait.json" &
-leader_pid_b=$!
-wait "$leader_pid_a"
-leader_status_a=$?
-wait "$leader_pid_b"
-leader_status_b=$?
+agent-cluster task dispatch <run-id> --task-profile review@1.0.0 --spec /path/to/review.json --name reviewer --direction down
+agent-cluster run watch <run-id> --timeout 300
 ```
 
-Inspect every exit status and wait-result file before reading workers. Do not use `prompt --wait` serially for independent workers, and do not pair fire-and-forget prompts with standalone waits because a standalone wait is not linked to a particular submission. For one worker, a foreground `prompt --wait` is acceptable.
+Inspect durable result messages and acknowledge them after synthesis:
+
+```bash
+agent-cluster inbox list <run-id>
+agent-cluster inbox ack <run-id> <message-id> --resolution "incorporated into synthesis"
+```
+
+`run watch` reconciles a fresh Herdr snapshot before subscribing, so restarting the foreground command recovers from missed transient events without resending prompts.
 
 ## Read, validate, and follow up
 
-After each wait, inspect lifecycle state and read the transcript:
+Inspect task state and normalized reports through the run and inbox commands:
 
 ```bash
-herdr agent get evidence_a
-herdr agent read evidence_a --source recent-unwrapped --lines 160
+agent-cluster run show <run-id>
+agent-cluster task show <run-id> <task-id>
 ```
 
 Treat `idle`, `done`, `blocked`, and `unknown` only as scheduling evidence. Determine completion from the response, artifacts, diffs, and tests.
 
 Use Herdr event subscriptions for runtime facts such as pane lifecycle, output matches, layout changes, and agent status when operating through the socket API. Do not treat a subscription event as a Worker result. Inspect the installed `herdr api schema` before relying on an inbox or result endpoint; if an explicit structured result channel exists, prefer it over terminal transcript parsing. Otherwise use `agent read` and the Markdown result contract. Do not assume that another agent framework's inbox is part of Herdr.
 
-If the full result is not recoverable from the terminal, create or select a temporary path outside the checkout, authorize that exact path, and ask the worker to write the complete result there and reply only with the path. Do not override a filesystem-wide no-write contract. Validate a saved result with:
+If the result is invalid or incomplete, send a bounded follow-up without silently redispatching the original task:
 
 ```bash
-uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py validate-result --file /path/to/result.md --json
+agent-cluster task follow-up <run-id> <task-id> --file /path/to/follow-up.md
 ```
 
 If a worker is blocked, read its state and output before replying. Answer only within the charter and decision rights. Escalate human-owned choices.
@@ -159,7 +156,7 @@ herdr agent read <owned-agent-name> --source recent-unwrapped --lines 200
 herdr pane close <owned-pane-id>
 ```
 
-After every close, refresh `herdr pane layout`, `herdr pane list`, and the remaining ownership ledger before issuing another close. Closing a pane may collapse or rearrange a layout branch, so a later owned pane ID may already be absent. Treat `pane_not_found` as successful cleanup only after a live-state query confirms that exact owned pane is gone.
+Use `agent-cluster run cleanup <run-id>` after evidence is captured. It captures final state and transcript again before closing and refreshes live state after each close. `retain_for_takeover` and unsuccessful `close_on_success` runs remain open unless the human explicitly authorizes `--force`. Closing a pane may collapse or rearrange a layout branch, so a later owned pane ID may already be absent. Treat `pane_not_found` as successful cleanup only after a live-state query confirms that exact owned pane is gone.
 
 Never close the caller pane, a pre-existing pane, or a pane whose ownership is uncertain. Closing a worker pane terminates its process; do not use `send-keys ctrl+c`, raw process killing, or `herdr server stop` as substitutes. Pane cleanup does not authorize deleting a worktree or uncommitted files.
 
