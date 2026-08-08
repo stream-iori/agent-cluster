@@ -16,6 +16,7 @@ test "${HERDR_ENV:-}" = 1
 herdr --help
 herdr agent
 herdr pane
+herdr api schema
 ```
 
 If the environment check fails, explain that this workflow requires running inside Herdr and stop. Treat the installed CLI help and the bundled `herdr` skill as authoritative if syntax differs from the examples below.
@@ -74,10 +75,10 @@ Do not delegate product direction, value trade-offs, the final definition of an 
 
 For every worker, specify goal, scope, forbidden actions, inputs, deliverable, acceptance, and when to stop and report. Require the standardized result sections.
 
-Use the deterministic helper when a contract is non-trivial:
+Use the deterministic helper when a contract is non-trivial. Run it through the skill's locked uv project so Markdown parsing dependencies remain reproducible:
 
 ```bash
-python3 <skill-dir>/scripts/contracts.py render-task --spec /path/to/task.json
+uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /path/to/task.json
 ```
 
 Read [contracts.md](references/contracts.md) for the JSON format, action-charter template, and role-specific prompt examples.
@@ -103,9 +104,9 @@ Submit independent prompts with submission-linked waits running concurrently so 
 
 ```bash
 leader_run_dir="$(mktemp -d)"
-herdr agent prompt evidence_a "$(python3 <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-a.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_a.wait.json" &
+herdr agent prompt evidence_a "$(uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-a.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_a.wait.json" &
 leader_pid_a=$!
-herdr agent prompt evidence_b "$(python3 <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-b.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_b.wait.json" &
+herdr agent prompt evidence_b "$(uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task --spec /tmp/evidence-b.json)" --wait --timeout 120000 >"$leader_run_dir/evidence_b.wait.json" &
 leader_pid_b=$!
 wait "$leader_pid_a"
 leader_status_a=$?
@@ -126,10 +127,12 @@ herdr agent read evidence_a --source recent-unwrapped --lines 160
 
 Treat `idle`, `done`, `blocked`, and `unknown` only as scheduling evidence. Determine completion from the response, artifacts, diffs, and tests.
 
+Use Herdr event subscriptions for runtime facts such as pane lifecycle, output matches, layout changes, and agent status when operating through the socket API. Do not treat a subscription event as a Worker result. Inspect the installed `herdr api schema` before relying on an inbox or result endpoint; if an explicit structured result channel exists, prefer it over terminal transcript parsing. Otherwise use `agent read` and the Markdown result contract. Do not assume that another agent framework's inbox is part of Herdr.
+
 If the full result is not recoverable from the terminal, create or select a temporary path outside the checkout, authorize that exact path, and ask the worker to write the complete result there and reply only with the path. Do not override a filesystem-wide no-write contract. Validate a saved result with:
 
 ```bash
-python3 <skill-dir>/scripts/contracts.py validate-result --file /path/to/result.md --json
+uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py validate-result --file /path/to/result.md --json
 ```
 
 If a worker is blocked, read its state and output before replying. Answer only within the charter and decision rights. Escalate human-owned choices.

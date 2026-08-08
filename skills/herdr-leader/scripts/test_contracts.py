@@ -78,6 +78,19 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(result["valid"])
         self.assertEqual(result["missing"], list(contracts.RESULT_SECTIONS))
 
+    def test_validate_ignores_blockquoted_and_setext_headings(self):
+        blockquoted = "\n".join(
+            f"> ## {section}\n> None\n" for section in contracts.RESULT_SECTIONS
+        )
+        result = contracts.validate_result(blockquoted)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["missing"], list(contracts.RESULT_SECTIONS))
+
+        setext = "\n".join(f"{section}\n---\nNone\n" for section in contracts.RESULT_SECTIONS)
+        result = contracts.validate_result(setext)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["missing"], list(contracts.RESULT_SECTIONS))
+
     def test_validate_rejects_wrong_case_and_order(self):
         text = complete_result().replace("## Conclusion", "## conclusion")
         result = contracts.validate_result(text)

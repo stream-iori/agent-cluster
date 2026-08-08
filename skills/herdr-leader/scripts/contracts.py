@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any, TextIO
+
+from markdown_it import MarkdownIt
 
 
 REQUIRED_TASK_FIELDS = (
@@ -31,6 +32,7 @@ RESULT_SECTIONS = (
     "Decision needed",
     "Artifacts",
 )
+MARKDOWN = MarkdownIt("commonmark")
 
 
 class ContractError(ValueError):
@@ -106,34 +108,29 @@ def render_task(spec: Any) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _headings_outside_fences(text: str) -> list[tuple[str, int, int]]:
+def _level_two_headings(text: str) -> list[tuple[str, int, int]]:
+    """Return top-level ATX h2 headings as (name, line, body_start_line)."""
     headings: list[tuple[str, int, int]] = []
-    fence_char: str | None = None
-    fence_length = 0
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        content = line.rstrip("\r\n")
-        if fence_char is not None:
-            closing = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_length},}}[ \t]*$"
-            if re.fullmatch(closing, content):
-                fence_char = None
-                fence_length = 0
-        else:
-            opening = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", content)
-            if opening:
-                token = opening.group(1)
-                fence_char = token[0]
-                fence_length = len(token)
-            else:
-                match = re.match(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n)?$", line)
-                if match:
-                    headings.append((match.group(1).strip(), offset, offset + len(line)))
-        offset += len(line)
+    tokens = MARKDOWN.parse(text)
+    for index, token in enumerate(tokens):
+        if (
+            token.type != "heading_open"
+            or token.tag != "h2"
+            or token.level != 0
+            or token.markup != "##"
+            or token.map is None
+        ):
+            continue
+        if index + 1 >= len(tokens) or tokens[index + 1].type != "inline":
+            continue
+        name = tokens[index + 1].content.strip()
+        headings.append((name, token.map[0], token.map[1]))
     return headings
 
 
 def validate_result(text: str) -> dict[str, Any]:
-    headings = _headings_outside_fences(text)
+    headings = _level_two_headings(text)
+    lines = text.splitlines()
     positions: dict[str, list[tuple[int, int]]] = {section: [] for section in RESULT_SECTIONS}
     for name, start, end in headings:
         if name in positions:
@@ -145,11 +142,11 @@ def validate_result(text: str) -> dict[str, Any]:
     actual_order = [name for name, _, _ in headings]
     out_of_order = actual_order != list(RESULT_SECTIONS)
     empty: list[str] = []
-    for index, (section, _, body_start) in enumerate(headings):
+    for index, (section, _, body_start_line) in enumerate(headings):
         if section not in positions or len(positions[section]) != 1:
             continue
-        body_end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
-        if not text[body_start:body_end].strip():
+        body_end_line = headings[index + 1][1] if index + 1 < len(headings) else len(lines)
+        if not "\n".join(lines[body_start_line:body_end_line]).strip():
             empty.append(section)
 
     valid = not missing and not duplicates and not unexpected and not out_of_order and not empty

@@ -22,7 +22,7 @@ cleanup:
 
 ## Worker task JSON
 
-`scripts/contracts.py render-task` accepts a JSON object. Every required field accepts either a non-empty string or a non-empty list of non-empty strings.
+`uv run --project <skill-dir> --frozen python <skill-dir>/scripts/contracts.py render-task` accepts a JSON object. Every required field accepts either a non-empty string or a non-empty list of non-empty strings. The uv lockfile pins the CommonMark parser used by result validation.
 
 Required fields:
 
@@ -69,6 +69,14 @@ The rendered prompt requires these exact level-two result headings:
 ```
 
 Write `None` when a section does not apply. Do not omit it.
+
+Result validation parses Markdown with `markdown-it-py` in CommonMark mode. It accepts only top-level ATX `##` headings, ignores headings inside fenced code blocks or block quotes, and rejects Setext headings, missing or duplicate sections, extra level-two sections, wrong order, and empty bodies.
+
+## Herdr transport boundary
+
+Use Herdr subscriptions to observe runtime events such as pane lifecycle, matched output, layout updates, and agent status changes. These events help the Leader schedule work but do not contain the Worker's complete structured result.
+
+Before reading a terminal transcript, inspect the installed `herdr api schema`. Prefer an explicit result or inbox endpoint if the installed Herdr version provides one. Otherwise read the pane transcript and validate the Markdown result. Do not assume that an inbox exposed by Codex, another agent runtime, or a future Herdr release exists in the current Herdr socket API.
 
 ## Role-specific prompt guidance
 
