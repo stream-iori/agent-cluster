@@ -1,4 +1,0 @@
-interface:
-  display_name: "Herdr Leader"
-  short_description: "Coordinate Codex workers through Herdr with human control"
-  default_prompt: "Use $herdr-leader to coordinate workers for this task while preserving my decision rights."

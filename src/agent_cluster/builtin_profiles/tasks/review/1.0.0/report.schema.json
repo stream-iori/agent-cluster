@@ -1,4 +1,0 @@
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["report_version", "task_profile", "status", "sections"],
-  "properties": {"report_version": {"const": 1}, "task_profile": {"const": "review@1.0.0"}, "status": {"const": "completed"}, "sections": {"type": "object", "required": ["conclusion", "findings", "validation", "residual_risks", "decision_needed", "artifacts"], "properties": {"conclusion": {"type": "string"}, "findings": {"type": "string"}, "validation": {"type": "string"}, "residual_risks": {"type": "string"}, "decision_needed": {"type": "string"}, "artifacts": {"type": "string"}}, "additionalProperties": false}}, "additionalProperties": false
-}

@@ -1,7 +1,0 @@
-{
-  "kind": "task", "id": "experiment", "version": "1.0.0", "description": "Small discriminating experiment.",
-  "task_schema": "task.schema.json", "report_schema": "report.schema.json", "prompt_intro": "Run the smallest safe experiment that distinguishes the stated hypotheses.",
-  "result_instructions": "Return every exact level-two section below. Preserve raw observations separately from interpretation.",
-  "task_fields": [{"key": "role", "label": "Role"}, {"key": "goal", "label": "Hypothesis and goal"}, {"key": "scope", "label": "Experiment scope"}, {"key": "forbidden", "label": "Forbidden actions"}, {"key": "inputs", "label": "Inputs"}, {"key": "context", "label": "Context"}, {"key": "deliverable", "label": "Expected deliverable"}, {"key": "acceptance", "label": "Observable outcomes"}, {"key": "stop_and_report", "label": "Stop and report when"}],
-  "report_sections": [{"key": "conclusion", "heading": "Conclusion"}, {"key": "method", "heading": "Method"}, {"key": "observations", "heading": "Observations"}, {"key": "interpretation", "heading": "Interpretation"}, {"key": "risks", "heading": "Risks"}, {"key": "decision_needed", "heading": "Decision needed"}, {"key": "artifacts", "heading": "Artifacts"}], "decision_section": "decision_needed"
-}
