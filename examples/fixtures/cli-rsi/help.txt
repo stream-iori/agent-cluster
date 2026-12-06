@@ -1,0 +1,7 @@
+Usage: demo-cli [--format text|json]
+
+Options:
+  --help  Show this help.
+
+Examples:
+  demo-cli

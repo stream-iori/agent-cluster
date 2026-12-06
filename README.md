@@ -1,5 +1,77 @@
 # Agent Cluster
 
+## 运行 Rust 原型
+
+示例用两个真实 Codex 任务完成一次 CLI 迭代。A 补齐 `--format` 的说明，外部评测发现缺少 JSON 用法示例，B 基于 A 的改动和报告补齐示例。Codex 以只读权限返回结构化修改，Rust 只写入隔离 worktree 的 `help.txt` 和 `prompt.md`。结果、改动和评测报告可通过命令行查询。
+
+准备 Rust `1.100.0`、Git 和已登录的 Codex CLI。使用 Codex CLI `0.174.0` 验证了这条路径。
+
+在第一个终端启动独立 App Server，记下打印的目录。
+
+```sh
+cluster_demo_dir=$(mktemp -d /tmp/agent-cluster.XXXXXX)
+printf '%s\n' "$cluster_demo_dir"
+codex app-server --listen "unix://$cluster_demo_dir/app.sock"
+```
+
+在第二个终端进入仓库。将 `cluster_demo_dir` 的值填为第一个终端打印的路径。
+
+```sh
+cargo build --locked --target-dir target --bins --examples
+cluster_demo_dir=/tmp/agent-cluster.XXXXXX
+target/debug/examples/cli_rsi \
+  --runtime target/debug/agent-cluster \
+  --socket "$cluster_demo_dir/app.sock" \
+  --state "$cluster_demo_dir/state" \
+  --run-id demo-1
+```
+
+结果为一行 JSON。`status` 为 `passed` 时，`help` 包含 `demo-cli --format json`，`task_a`、`task_b` 和两个评测报告 ID 可用于追溯。首次运行加 `--stop-after-a` 可停在 A 的评测之后。同一运行 ID 再运行时省略该参数，即可接续 B。
+
+填入结果中的任务和报告 ID，查询状态、列出产物或读取报告。
+
+```sh
+task_id=TASK_ID
+report_id=ARTIFACT_ID
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task status "$task_id"
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task artifacts "$task_id"
+target/debug/agent-cluster --state "$cluster_demo_dir/state" artifact read "$report_id"
+```
+
+`task run --socket PATH --spec FILE` 接收包含 `idempotency_key`、`goal`、绝对 `repo` 路径和完整 `base_commit` 的 JSON。后续任务可提供 `input_changeset` 及同一来源任务的 `evaluation`。`task run` 返回任务状态，调用方以 JSON 中的 `status` 和 `attention` 判断结果。`artifact register --task ID --kind evaluation --file FILE` 登记外部评测报告。
+
+同一状态目录只执行一个任务。重复提交相同请求会返回原任务。交付或执行结果未知时保留原任务占用，状态查询仍可用。出现 `settlement_pending` 时，重试同一请求可以继续保存已核实结果。示例仓库、worktree、SQLite 和产物都保留在指定状态目录。
+
+## Rust 代码结构
+
+```text
+src/
+├── main.rs           程序入口
+├── cli.rs            CLI 参数、命令分发和输出
+├── runtime.rs        串联任务受理、派发和结算
+├── contracts.rs      任务输入和可应用的文件修改
+├── codex/
+│   ├── mod.rs        thread/turn 操作和轮次事件关联
+│   └── rpc.rs        Unix socket、WebSocket 和 JSON-RPC 请求对应
+├── store/
+│   ├── mod.rs        SQLite 连接和执行锁
+│   ├── schema.sql    持久化表与约束
+│   ├── tasks.rs      任务记录和状态转换
+│   └── artifacts.rs  产物写入、索引和内容校验
+└── workspace.rs      Git worktree 和受限文件修改
+
+examples/cli_rsi/
+├── main.rs           两轮流程和接续记录
+├── evaluation.rs     读取产物、评测和登记报告
+└── fixture.rs        示例仓库和可信 CLI
+```
+
+任务完成时，任务状态与产物索引在同一个 SQLite 事务里提交。RSI 示例通过公开 CLI 运行和评测任务。
+
+## 历史版本说明
+
+以下内容记录此前的 Python 与 Herdr 版本。
+
 Agent Cluster 是一个运行在前台的轻量 Leader Runtime。它让人类只与一个 Leader Codex 交互，由 Leader 通过 Herdr 创建和观察 Worker pane、下发结构化任务、收集证据、追问并综合结果。
 
 它不是通用 Agent Orchestrator，也不重复实现终端管理和消息总线：

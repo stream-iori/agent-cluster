@@ -1,0 +1,79 @@
+use std::path::PathBuf;
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const HELP_FILE: &str = "help.txt";
+pub const PROMPT_FILE: &str = "prompt.md";
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_EVALUATION_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSpec {
+    pub idempotency_key: String,
+    pub goal: String,
+    pub repo: PathBuf,
+    pub base_commit: String,
+    pub input_changeset: Option<String>,
+    pub evaluation: Option<String>,
+}
+
+impl TaskSpec {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=128).contains(&self.idempotency_key.len())
+                && !self.idempotency_key.chars().any(char::is_control),
+            "idempotency_key must contain 1 to 128 bytes and no control characters"
+        );
+        validate_text(&self.goal, "goal")?;
+        ensure!(self.repo.is_absolute(), "repo must be an absolute path");
+        ensure!(
+            [40, 64].contains(&self.base_commit.len())
+                && self
+                    .base_commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "base_commit must be a full lowercase Git commit ID"
+        );
+        ensure!(
+            self.evaluation.is_none() || self.input_changeset.is_some(),
+            "evaluation requires an input_changeset"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEdits {
+    pub help_text: String,
+    pub prompt_text: String,
+}
+
+impl FileEdits {
+    pub fn validate(&self) -> Result<()> {
+        validate_text(&self.help_text, HELP_FILE)?;
+        validate_text(&self.prompt_text, PROMPT_FILE)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Settlement {
+    pub before: FileEdits,
+    pub edits: FileEdits,
+}
+
+pub fn validate_text(text: &str, field: &str) -> Result<()> {
+    ensure!(
+        !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES && !text.contains('\0'),
+        "{field} must be nonempty text of at most {MAX_TEXT_BYTES} bytes"
+    );
+    Ok(())
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
