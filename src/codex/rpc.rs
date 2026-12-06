@@ -172,3 +172,17 @@ pub(super) fn human_method(message: &Value) -> bool {
             )
         )
 }
+
+pub(super) fn turn_notification(message: &Value, thread_id: &str) -> bool {
+    message["params"]["threadId"].as_str() == Some(thread_id)
+        && (matches!(
+            message["method"].as_str(),
+            Some(
+                "turn/started"
+                    | "turn/completed"
+                    | "item/started"
+                    | "item/completed"
+                    | "serverRequest/resolved"
+            )
+        ) || human_method(message))
+}

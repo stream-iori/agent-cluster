@@ -4,6 +4,12 @@ use serde_json::{Value, json};
 
 use super::Store;
 
+pub(crate) struct QueuedReply {
+    pub request_id: String,
+    pub rpc_id: Value,
+    pub result: Value,
+}
+
 impl Store {
     pub(super) fn has_human_requests(&self) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_requests')", [], |row| row.get(0))?)
@@ -13,7 +19,9 @@ impl Store {
         &self,
         task: &str,
         connection: &str,
-        message: &Value,
+        rpc_id: &Value,
+        method: &str,
+        payload: &Value,
         allowed: bool,
     ) -> Result<()> {
         self.db.execute(
@@ -24,9 +32,9 @@ impl Store {
                 uuid::Uuid::new_v4().to_string(),
                 task,
                 connection,
-                message["id"].to_string(),
-                message["method"].as_str(),
-                message["params"].to_string(),
+                rpc_id.to_string(),
+                method,
+                payload.to_string(),
                 allowed
             ],
         )?;
@@ -140,7 +148,7 @@ impl Store {
         Ok(json!({"request_id":id,"state":"queued"}))
     }
 
-    pub fn next_reply(&self, task: &str, connection: &str) -> Result<Option<(String, Value)>> {
+    pub fn next_reply(&self, task: &str, connection: &str) -> Result<Option<QueuedReply>> {
         let row: Option<(String, String, String)> = self.db.query_row(
             "UPDATE human_requests SET state='sending'
              WHERE request_id=(SELECT request_id FROM human_requests WHERE task_id=?1 AND connection=?2
@@ -148,12 +156,12 @@ impl Store {
              RETURNING request_id,rpc_id,reply", params![task,connection],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional()?;
-        row.map(|(id, rpc, reply)| {
-            Ok((
-                id,
-                json!({"id":serde_json::from_str::<Value>(&rpc)?,
-            "result":serde_json::from_str::<Value>(&reply)?}),
-            ))
+        row.map(|(request_id, rpc, reply)| {
+            Ok(QueuedReply {
+                request_id,
+                rpc_id: serde_json::from_str(&rpc)?,
+                result: serde_json::from_str(&reply)?,
+            })
         })
         .transpose()
     }

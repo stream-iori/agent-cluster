@@ -108,14 +108,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn reconcile_controls(&self, task: &str, turn: &serde_json::Value) -> Result<()> {
-        if let Some(items) = turn["items"].as_array() {
-            for input in items.iter().filter(|value| value["type"] == "userMessage") {
-                if let Some(id) = input["clientId"].as_str() {
-                    self.db.execute("UPDATE steer_actions SET state='acknowledged' WHERE task_id=?1 AND action_id=?2
-                        AND turn_id=?3 AND state IN ('sending','delivery_unknown')",params![task,id,turn["id"].as_str()])?;
-                }
-            }
+    pub fn reconcile_controls<'a>(
+        &self,
+        task: &str,
+        turn: Option<&str>,
+        client_message_ids: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        for id in client_message_ids {
+            self.db.execute(
+                "UPDATE steer_actions SET state='acknowledged' WHERE task_id=?1 AND action_id=?2
+                 AND turn_id=?3 AND state IN ('sending','delivery_unknown')",
+                params![task, id, turn],
+            )?;
         }
         Ok(())
     }

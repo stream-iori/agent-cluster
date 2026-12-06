@@ -556,16 +556,17 @@ mod tests {
                 store.request_cancel(&task).unwrap();
                 assert!(!store.cancellation_requested(&task).unwrap());
 
-                let request =
-                    serde_json::json!({"id":42,"method":"item/tool/requestUserInput","params":{}});
+                let rpc_id = serde_json::json!(42);
+                let method = "item/tool/requestUserInput";
+                let payload = serde_json::json!({});
                 store
-                    .record_request(&task, "old-connection", &request, false)
+                    .record_request(&task, "old-connection", &rpc_id, method, &payload, false)
                     .unwrap();
                 store.stale_requests(&task).unwrap();
                 let stale = store.list_requests(&task, false).unwrap();
                 assert_eq!(stale[0]["state"], "stale");
                 store
-                    .record_request(&task, "new-connection", &request, false)
+                    .record_request(&task, "new-connection", &rpc_id, method, &payload, false)
                     .unwrap();
                 let requests = store.list_requests(&task, false).unwrap();
                 assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);

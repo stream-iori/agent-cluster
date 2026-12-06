@@ -4,7 +4,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use super::{Answers, Codex, CompletedTurn, StartedTurn, completed_turn};
+use super::turn::{Answers, TurnSnapshot};
+use super::{Codex, CompletedTurn, StartedTurn};
 
 impl Codex {
     pub(crate) fn observe_human_requests(&mut self, thread: &str) {
@@ -111,7 +112,7 @@ impl Codex {
         thread_id: &str,
         turn: &mut StartedTurn,
         workspace: &Path,
-    ) -> Result<Value> {
+    ) -> Result<TurnSnapshot> {
         let mut cursor = Value::Null;
         let mut seen = HashSet::new();
         loop {
@@ -151,6 +152,7 @@ impl Codex {
                             })
                         })
                         .cloned()
+                        .map(TurnSnapshot)
                         .context("recorded turn is absent from history");
                 }
                 Err(error) => return Err(error),
@@ -163,7 +165,7 @@ impl Codex {
                 .iter()
                 .find(|entry| entry.get("id").and_then(Value::as_str) == Some(&turn.id))
             {
-                return Ok(found.clone());
+                return Ok(TurnSnapshot(found.clone()));
             }
             let next = page
                 .get("nextCursor")
@@ -181,9 +183,9 @@ impl Codex {
         &mut self,
         thread_id: &str,
         turn: &mut StartedTurn,
-        snapshot: &Value,
+        snapshot: &TurnSnapshot,
     ) -> Result<CompletedTurn> {
-        let mut completed = completed_turn(snapshot, Answers::default())?;
+        let mut completed = snapshot.complete(Answers::default())?;
         if completed.status != "completed" || completed.output.is_some() {
             return Ok(completed);
         }
@@ -250,20 +252,7 @@ impl Codex {
         let (result, events) = self
             .rpc
             .response(id, |message| {
-                message.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
-                    && matches!(
-                        message.get("method").and_then(Value::as_str),
-                        Some(
-                            "item/started"
-                                | "item/completed"
-                                | "turn/started"
-                                | "turn/completed"
-                                | "serverRequest/resolved"
-                        )
-                    )
-                    || super::rpc::human_method(message)
-                        && message.pointer("/params/threadId").and_then(Value::as_str)
-                            == Some(thread_id)
+                super::rpc::turn_notification(message, thread_id)
             })
             .await?;
         ensure!(
@@ -295,8 +284,8 @@ impl StartedTurn {
         }
     }
 
-    pub fn include_history(&mut self, thread_id: &str, turn: &Value) -> Result<()> {
-        if let Some(items) = turn.get("items").and_then(Value::as_array) {
+    pub fn include_history(&mut self, thread_id: &str, turn: &TurnSnapshot) -> Result<()> {
+        if let Some(items) = turn.items() {
             ensure!(
                 self.buffered.len() + items.len() <= 256,
                 "too many buffered turn items"

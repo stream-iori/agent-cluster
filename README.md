@@ -203,11 +203,19 @@ src/
 ├── main.rs           程序入口
 ├── cli.rs            CLI 参数、命令分发和输出
 ├── config.rs         项目配置与派发授权
-├── runtime.rs        串联任务受理、派发和结算
-├── runtime/         驻留调度和原轮次恢复
+├── runtime.rs        任务受理和首次派发
+├── runtime/
+│   ├── supervisor.rs 驻留调度和 Worker 占用
+│   ├── task.rs       任务模式、输出约束和工作区准备
+│   ├── turn.rs       处理轮次事件、审批和控制请求
+│   ├── recovery.rs   核对历史并恢复原轮次
+│   ├── repository.rs 构造仓库变更和审查产物
+│   └── settlement.rs 校验终态并提交结果
 ├── contracts.rs      任务输入和可应用的文件修改
 ├── codex/
-│   ├── mod.rs        thread/turn 操作和轮次事件关联
+│   ├── mod.rs        创建 Thread 和启动 Turn
+│   ├── recovery.rs   订阅原轮次并读取历史
+│   ├── turn.rs       解码轮次事件并收集终态证据
 │   └── rpc.rs        Unix socket、WebSocket 和 JSON-RPC 请求对应
 ├── store/
 │   ├── mod.rs        SQLite 连接和执行锁
