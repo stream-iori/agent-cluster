@@ -40,7 +40,7 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" artifact read "$rep
 
 `task run --socket PATH --spec FILE` 接收包含 `idempotency_key`、`goal`、绝对 `repo` 路径和完整 `base_commit` 的 JSON。后续任务可提供 `input_changeset` 及同一来源任务的 `evaluation`。`task run` 返回任务状态，调用方以 JSON 中的 `status` 和 `attention` 判断结果。`artifact register --task ID --kind evaluation --file FILE` 登记外部评测报告。
 
-同一状态目录只执行一个任务。重复提交相同请求会返回原任务。交付或执行结果未知时保留原任务占用，状态查询仍可用。出现 `settlement_pending` 时，重试同一请求可以继续保存已核实结果。示例仓库、worktree、SQLite 和产物都保留在指定状态目录。
+每个 Worker 同时执行一个未结算任务。未指定 Worker 时使用 `default`。重复提交相同请求会返回原任务。交付或执行结果未知时保留原任务占用，状态查询仍可用。出现 `settlement_pending` 时，重试同一请求可以继续保存已核实结果。示例仓库、worktree、SQLite 和产物都保留在指定状态目录。
 
 ### 恢复同一轮次
 
@@ -52,6 +52,25 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" task recover "$task
 ```
 
 恢复会接回已确认的活跃轮次，或补收离线期间的结果。重复恢复可返回已结算的原任务和产物。若提交时指定了 `--history-namespace`，恢复时传同一个值，默认是 `agent-cluster-local`。缺少原生轮次 ID、恢复快照或结果证据时，查看状态中的待确认原因。
+
+### 并行 Worker、取消和人工输入
+
+下列命令使用同一个状态目录。各 Worker 拥有独立的任务占用和 worktree。
+
+| 操作 | 命令 |
+| --- | --- |
+| 注册 Worker | `worker register second` |
+| 指定 Worker | `task run --worker second --socket PATH --spec FILE` |
+| 使用 Writer | 在 `task run` 上加 `--writer` |
+| 请求取消 | `task cancel TASK_ID` |
+| 启用人工交互 | 在 `task run` 上加 `--interactive` |
+| 查询提问或审批 | `task input-requests TASK_ID` 或 `task approvals TASK_ID` |
+| 回答问题 | `input respond REQUEST_ID --answers-file FILE` |
+| 回应审批 | `approval respond REQUEST_ID --decision accept\|decline` |
+
+所有命令通过前台进程持有 App Server 连接，查询和回复在另一终端运行。答案文件以问题 ID 为键，例如 `{"format":{"answers":["JSON"]}}`。回复先排队，连接发送后标为 `sent`，App Server 确认请求关闭后标为 `sent_closed`。断线后旧请求不能补发。只读交互使用 Codex Plan 模式。没有阻塞输入能力的部署可由上层分两次提交任务，先获取选择，再带着答案提交下一项任务。
+
+Writer 只结算隔离 worktree 中对 `help.txt` 和 `prompt.md` 的修改。成功后可用 `input_changeset` 复用产物。无法确认工具停止写入时，任务保留占用。审批可拒绝扩大权限的操作，只允许批准能绑定到指定文件的单次修改。
 
 ## Rust 代码结构
 
