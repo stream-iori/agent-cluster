@@ -29,12 +29,13 @@ SQLite 的当前状态行和 outbox 调度字段可以更新；已记录的 Acti
 
 ## 2. config.toml 与有效配置
 
-以下仅为目标配置示例，不是当前 Python 的已实现配置接口：
+以下是目标 Runtime 的配置示例。
 
 ```toml
 [runtime]
 max_active_executions = 8
 max_retained_bytes = 10737418240
+min_settlement_free_bytes = 268435456
 max_thread_starts_per_minute = 4
 reconcile_interval_seconds = 30
 [app_server]
@@ -85,7 +86,7 @@ Worker 一次一个 Task 是不变量，不提供可调到大于 1 的选项。W
 ```text
 projects, project_context_versions, workers, worker_assignments
 tasks, task_dependencies, attempts, turns, turn_dispatches
-agent_sessions, session_uses, agent_approvals
+agent_sessions, agent_approvals
 repositories, workspaces, workspace_accesses, changesets
 results, result_acceptance_records, artifacts, summary_versions
 human_decisions, human_interventions, execution_holds, cancel_requests
@@ -115,8 +116,8 @@ ON turns(attempt_id) WHERE released_at IS NULL;
 CREATE UNIQUE INDEX one_dispatch_per_turn
 ON turn_dispatches(turn_id) WHERE resolved_at IS NULL;
 
-CREATE UNIQUE INDEX one_active_use_per_session
-ON session_uses(session_id) WHERE released_at IS NULL;
+CREATE UNIQUE INDEX one_active_attempt_per_session
+ON attempts(session_id) WHERE released_at IS NULL;
 
 CREATE UNIQUE INDEX one_local_record_per_codex_thread
 ON agent_sessions(codex_namespace, codex_thread_id)
@@ -129,7 +130,7 @@ WHERE released_at IS NULL AND mode = 'write';
 
 不按 running/unknown 等枚举圈定活跃范围，因此 delivery unknown、取消未确认、等待人、结果待验收不会漏出排他约束。
 
-codex_namespace 是受管历史的作用域。pending_ref 时 codex_thread_id 可空。归档仍保留原生引用唯一性。SessionUse 按 Attempt 关联，并校验原 Worker 和 Task 归属。
+codex_namespace 是受管历史的作用域。pending_ref 时 codex_thread_id 可空。归档仍保留原生引用唯一性。会话占用由未释放的 Attempt 持有，事务校验原 Worker 和 Task 归属。
 
 严格读写互斥仍需事务检查：在 BEGIN IMMEDIATE 短事务中查询该 path 的所有未释放访问，校验 reader/writer 兼容性后插入；上面的 writer 索引不能独自保证读写互斥。路径标准化、大小写/符号链接和 repository 身份必须先统一。外部进程不受该数据库约束。
 
@@ -182,6 +183,14 @@ rename 成功但事务没提交会留下孤立文件；启动扫描只列为 orp
 
 数据库引用文件缺失或 hash 错误时保存 artifact_unavailable Hold，阻止依赖动作，但不重写历史验收记录。恢复必须验证备份清单中的所有被引用文件。备份使用一致 SQLite snapshot 加该快照引用的不可变文件集合，不直接复制仍在写入的裸数据库文件。
 
+<a id="restore-backup"></a>
+
+### 4.3 从旧备份恢复
+
+通过显式恢复入口还原备份，先进入只读对账模式。同一数据库的进程重启沿用最新持久状态；旧快照里的待发送动作和审批可能早于 Codex 及 Git 现场。
+
+隔离快照中所有未结算的外部动作，包括看似尚未发送的项。用原生历史、已有证据和受管资源核对。确认既有执行则补记结果；确认无副作用且无迟到风险后，才可明确授权新动作。检查快照之后出现的线程和工具活动，无法确定归属时冻结相关 Worker 和目录。旧动作和审批保持隔离，受影响的资源经核对后再开放派发。
+
 ## 5. Action、Observation、Domain Event
 
 ```text
@@ -212,7 +221,7 @@ stateDiagram-v2
     HumanRequired --> Failed: verified no effect
 ```
 
-人决定重试时创建关联的新 Action/step，不能把旧 unknown 覆盖成“从未执行”。无法澄清却决定停止追查可追加 abandoned decision，但占用不因“放弃调查”自动释放。
+人决定重试时创建关联的新 Action/step，保留旧 unknown。停止追查可追加 abandoned decision。只有满足[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)，或取得对应执行已静止的证据并完成结算，才释放相应占用。
 
 一个业务动作可以有多个持久步骤，例如取消包含冻结 dispatch、中断请求、证据捕获、结算。每一步分别保存 intent/observation，不能只在第一步记一条日志后连续做多个不可恢复副作用。
 
@@ -247,7 +256,7 @@ Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、
 | --- | --- | --- | --- |
 | 加载配置 | digest、期望与有效状态、override | 版本化配置快照 | 无 |
 | 提交 Task | 任务、依赖、输入版本 | 合同与 Profile 快照 | 无 |
-| 分配 Worker 和准备目录 | assignment、Attempt、SessionUse、目录占用 | 基线与输入版本 | 需要时物化 Git worktree |
+| 分配 Worker 和准备目录 | assignment、Attempt、目录占用 | 基线与输入版本 | 需要时物化 Git worktree |
 | 创建 thread | 创建意图、原生引用或未知 | 关联证据和配置快照 | `thread/start` |
 | 派发或补话 | Turn、dispatch 或独立补话 Action | prompt、补话、响应 | `turn/start` 或 `turn/steer` |
 | 结果捕获与验收 | Result、ChangeSet、版本化验收及占用结算 | 原生结果、测试证据、变更快照 | 读取历史或目录 |

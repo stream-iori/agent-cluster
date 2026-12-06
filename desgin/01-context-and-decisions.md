@@ -10,7 +10,7 @@
 | Runtime | 保存业务状态和动作记录，串行协调每个 Worker，审核审批和工作目录归属。 |
 | App Server | 执行已提交的轮次，提供 thread、turn、item 和审批的原生证据。 |
 
-Rust Runtime 的启动、停止和崩溃只影响调度连接。App Server 由独立服务管理，保持驻留。**Rust Runtime 重启时，已提交且可继续的轮次须在原 App Server 继续运行。** 等待人类审批的工作遵循审批结果。若 App Server 自己退出或重启，Runtime 走历史对账流程，按证据处理未结算执行。[恢复与验收](06-runtime-architecture.md#recovery)
+App Server 由独立服务管理，生命周期与 Rust Runtime 分开。**Rust Runtime 重启时，已提交且可继续的轮次须在原 App Server 继续运行。** 还需审批的工作以部署版 App Server 实际返回的等待、拒绝或结束为准。App Server 自己退出或重启时，Runtime 按历史证据处理未结算执行。[恢复与验收](06-runtime-architecture.md#recovery)
 
 ## 2. Project、Worker 与会话
 
@@ -38,6 +38,8 @@ Rust Runtime 的启动、停止和崩溃只影响调度连接。App Server 由�
 
 进行中的补话绑定当前轮次。轮次结束后的追问是新的 Turn。旧 Task 已完成时，可读历史，也可提交引用其结果的新 Task。发现外部写入了受管线程时，记录冲突并冻结相关自动输入，等人确认后再恢复。
 
+<a id="workspace-permissions"></a>
+
 ## 5. 工作目录策略
 
 | Task 类型 | 默认策略 |
@@ -48,6 +50,8 @@ Rust Runtime 的启动、停止和崩溃只影响调度连接。App Server 由�
 | Review | `review_target`，绑定不可变 ChangeSet 或确定提交 |
 
 同一物理路径的受管写占用互斥。不同 Writer Task 默认用独立 worktree。测试、Review 和修复引用确定版本。取消和验收保留目录，Git 集成和资源回收由明确授权触发。[领域模型](03-domain-model.md)
+
+派发前核对部署版实际生效的 Codex 权限。Explorer、Reviewer 使用只读沙箱。Writer 的可写范围限定为分配的 worktree 和明确授权的辅助路径。cwd 和目录占用负责定位和协调，写入限制由沙箱执行。审批绑定具体工具动作和目标。无法核实生效范围或审批将超出授权时暂停该动作，交给人工处理。[Codex 轮次权限](https://learn.chatgpt.com/docs/app-server#turns)
 
 ## 6. 状态变更和审计
 

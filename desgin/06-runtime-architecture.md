@@ -48,13 +48,14 @@ Runtime 只从一个受管状态目录写入任务线程。部署为对应 Runti
 | App Server 自己退出或重启 | 先只读查历史。保留未知交付和停止占用，只有证据充分或经人工核实才结算。 |
 | Rust 找不到 App Server | 退避重连，冻结新副作用。已提交工作的进度以重新取得的证据为准。 |
 | 事件丢失或重复 | 按 thread/turn/item 识别事实，重新读取历史补缺。流式增量按当前连接处理，持久结果以可核对的快照或终态为准。 |
-| `thread/start` 响应丢失 | 记录创建未知。无法证实归属时，保留相关占用，暂停发送 prompt。 |
+| `thread/start` 响应丢失 | 暂停发送 prompt。满足[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)时，可关闭本地 Attempt 并释放占用，保留孤儿候选和创建未知证据。 |
+| 从旧备份恢复 | 先隔离快照中的旧 outbox 和待审批项，只读核对外部进度。逐项恢复已核实的资源和动作。[备份恢复](05-data-and-actions.md#restore-backup) |
 
 轮次或审批在对账期间可能继续变化。对账时缓存观察，结算前检查新到事件。重连只为查证和观察，新的生成仍需走有明确身份和意图的派发动作。[协议证据](08-codex-app-server-contract.md)
 
 ## 3. 派发与取消
 
-派发顺序为保存输入和意图 → 提交命令与 outbox → 标记 dispatch_started → 核对 thread 当前执行占用 → 发 `turn/start` → 保存外部响应、通知或未知。已经开始且无法确认交付的请求，只读查历史和相关证据。
+派发顺序为保存输入和意图 → 提交命令与 outbox → 核对 thread 当前执行占用、实际沙箱权限和前序写入状态 → 在短事务中复核当前授权、Revision 和 Hold，并标记 dispatch_started → 发 `turn/start` → 保存外部响应、通知或未知。已开始且无法确认交付的请求，只读查历史和相关证据。[执行权限](01-context-and-decisions.md#workspace-permissions)
 
 取消顺序为记录请求并冻结新派发 → 撤销尚未开始的发送 → 核对目标原生 thread 和 turn → 按需发 `turn/interrupt` → 等终态并检查相关工具和写入 → 保存证据并结算。若之前的发送仍可能迟到，或写入静止无法核实，保留占用。以 SQLite 首个已提交的业务决定处理取消与验收的竞态。[结算规则](04-lifecycles.md)
 
@@ -64,19 +65,23 @@ Runtime 只从一个受管状态目录写入任务线程。部署为对应 Runti
 | --- | --- |
 | `task.submit` / `task.assign` | 建立任务、分配 Worker、准备工作目录和受管 thread。 |
 | `task.steer` | 对已核对且仍活跃的当前轮次补话，校验预期原生 turn ID，保存本次输入和结果。 |
-| `task.follow_up` | 当前轮结算、同一 Task 和 Attempt 仍可继续时，在原 thread 发新轮次。 |
+| `task.follow_up` | 当前轮结算、同一 Task 和 Attempt 可继续时，在原 thread 发新轮次。Writer 还须确认上一轮相关写入已静止；等待证据期间保留追问为待派发。 |
 | `task.accept` / `task.reject` / `task.cancel` | 按版本记录决定。授权继续和拒绝结果各有独立记录。 |
 | `task.interrupt` | 明确请求停止该 Task 仍可核实的活跃轮次。可用于验收后尚未结算的执行，保留既有业务决定。 |
-| `approval.respond` | 校验调用者、目标和待响应请求，将决定回到仍有效的 App Server 请求。 |
+| `approval.respond` | 校验调用者、待响应请求、具体工具动作及目标。只向仍有效且符合本次授权的请求返回决定。 |
 | `human.intervention.begin` / `human.intervention.end` | 暂停或恢复相关 Worker 的自动派发，继续观察，按明确决定处理当前任务。 |
 | `session.inspect` / `session.archive` | 查看历史和受管引用，或归档本地 Session 记录。 |
 | `workspace.inspect` / `changeset.capture` / `changeset.materialize` / `worktree.remove` | 读取、交接版本，或按授权和占用检查回收目录。 |
 
 保留既有 Project 和 Worker 的业务生命周期入口。操作旧会话时可以检查历史或创建关联新 Task。工具审批或询问持久化为待处理记录。重连后仅按仍能核对的请求响应，过期或无法核对的请求显示缺口，由人判断后续。Runtime 关闭期间的审批行为以实际部署版本的证据为准。
 
+审批恢复分三类。已批准且可继续的工具执行纳入续跑验收。断线前已出现的待审批请求在重连后核对有效性。离线期间新出现的审批按部署版返回处理：请求仍有效则交给人，已被拒绝或轮次已结束则记录结果，后续动作重新走明确授权。
+
 ## 5. 容量与保留
 
-分别计量配置 Worker、活跃轮次、待结算执行、写入占用和保留数据的磁盘大小。未知派发继续占用容量。已结算的空闲 thread 可以卸载，已保留的 thread 历史、worktree 和 Artifact 仍占磁盘。配额不足时暂停受影响的新分配，展示占用和回收候选，继续观察已有任务。
+分别计量活跃轮次、待结算执行、写入占用及磁盘使用。磁盘统计覆盖 App Server 历史、在途和保留中的 worktree、Artifact 及 SQLite/WAL。未知派发继续占用容量，已结算的空闲 thread 可以卸载，保留历史仍计入磁盘。
+
+磁盘配额留出 SQLite、取消动作和关键结算证据的空间。最低预留量由 `min_settlement_free_bytes` 配置。部署通过独立卷或实际可执行的配额限制在途工具和历史写入侵占预留空间，监控阈值用于提前暂停新派发。达到阈值时优先保留结算所需记录，暂停非关键抓取，展示占用和回收候选，继续处理在途任务。若连关键记录也无法持久化，冻结新副作用，保留未结算占用并报告故障。
 
 <a id="acceptance"></a>
 
@@ -85,10 +90,13 @@ Runtime 只从一个受管状态目录写入任务线程。部署为对应 Runti
 | 验证 | 通过条件 |
 | --- | --- |
 | 连接与事件 | Fake JSON-RPC 覆盖握手、审批往返、事件先于响应、重复事件、历史分页和断线期间漏收。 |
-| 派发不确定 | 分别丢失 `thread/start` 与 `turn/start` 响应。查证前保留占用，历史中无法确认的请求保持未知，原请求无重复执行。 |
+| 派发不确定 | 丢失 `thread/start` 响应且能证明从未派发时，安全放弃本地准备；模拟迟到响应，确认旧 Attempt 保持终态。丢失 `turn/start` 响应时先对账，未知执行不重复派发。 |
 | 隔离与取消 | A、B 两个 Worker 并行。取消 A，核对其目标和终态，确认 B 继续。A 的写入证据不足时继续持有目录占用。 |
+| Writer 继续执行 | 前一轮已终止，后台工具仍在写；同一 Attempt 的追问停在待派发。工具停止、取得静止证据后才开启下一轮。 |
+| 有效权限 | 在临时目录中验证只读 Worker 写入被拦截；Writer 可写自己的 worktree，向未授权目录写入被拦截。审批同时校验工具动作和目标。 |
 | **Runtime 重启续跑** | 使用同一个独立 App Server，启动两个 Worker。让测试工具在断线窗口内继续做可观察的工作。终止并重启 Rust Runtime，验证原 thread/turn 的工具继续执行，接回在途轮次，补收断线期间完成的结果，各只登记一次。 |
-| 审批与 App Server 重启 | 覆盖待审批时断线。仅处理重新核对为有效的请求。单独终止 App Server，验证只读对账、未知处理和占用保留。 |
-| 存储与交接 | 验证 SQLite 排他约束、派发前后崩溃、Artifact 断点、Write/Review/修复之间的 ChangeSet 交接和容量耗尽。 |
+| 离线期间的审批 | 分开验证已批准工具继续执行、已有审批重连，以及离线期间首次出现审批。按部署版记录继续、等待或拒绝，已无效请求交由人工处理后续。 |
+| App Server 重启与旧备份恢复 | 单独终止 App Server 验证只读对账。恢复一份早于 `turn/start` 的 SQLite 备份，Codex 中保留已执行记录，确认旧动作被隔离且不重复发送。 |
+| 存储与交接 | 验证 SQLite 排他约束、Artifact 断点及 ChangeSet 交接。达到磁盘阈值后，在途增长受部署配额约束，控制面仍可持久化取消动作和关键结算证据。 |
 
 实施先验证协议和独立进程续跑，再实现领域事务、单 Worker 流程和并发结算，最后验证目录交接、容量及长时间运行。部署版本须通过含真实工具的续跑测试，才能作为首版发布后端。测试使用自己拥有的 thread、App Server 和工作目录。[协议基线](08-codex-app-server-contract.md)

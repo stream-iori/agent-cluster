@@ -12,7 +12,6 @@
 | Attempt | 这次采用哪套执行策略？ | 不等于一次网络请求 |
 | Turn | 这份 prompt 是否交付，得到了什么？ | 不等于业务验收 |
 | AgentSession | 哪份原生对话历史？ | 不表示当前进程位置 |
-| SessionUse | 哪个 Attempt 仍有该 thread 的受管执行占用？ | 独立于连接状态和线程加载状态 |
 | AgentApproval | 哪次执行正在等待哪个服务端请求的决定？ | 需要核对请求是否仍有效 |
 | Workspace | 哪个目录、什么基线被保留？ | 不表示谁仍占用写权限 |
 | WorkspaceAccess | 哪次执行仍占用这个目录？ | 不决定目录是否删除 |
@@ -30,8 +29,6 @@ erDiagram
     ATTEMPT ||--o{ TURN : contains
     ATTEMPT }o--|| AGENT_SESSION : selects
     TASK ||--o{ AGENT_SESSION : retains
-    AGENT_SESSION ||--o{ SESSION_USE : grants
-    ATTEMPT ||--o{ SESSION_USE : holds
     TURN ||--o{ AGENT_APPROVAL : awaits
     REPOSITORY ||--o{ WORKSPACE : contains
     TASK ||--o{ WORKSPACE_ACCESS : acquires
@@ -101,7 +98,7 @@ released_at
 
 不创建新 Attempt：同策略 follow-up、只读查询重试、重连对账、确认未发送后重新投递同一语义 Turn。重新投递产生新的发送 Action/dispatch，保留旧记录。
 
-同一 Attempt 内的后续轮次沿用 thread。Runtime 重连后接回原轮次，或用历史补收原结果。只有换会话或执行策略才建立新 Attempt。
+同一 Attempt 内的后续轮次沿用 thread。Writer 的上一轮已结算且相关写入已确认静止后，才可派发下一轮。Runtime 重连后接回原轮次，或用历史补收原结果。只有换会话或执行策略才建立新 Attempt。
 
 ## 6. Turn 与发送动作
 
@@ -121,7 +118,7 @@ response_artifact_id, result_validation, released_at
 - 连接内请求 ID 负责响应关联。原生 thread/turn ID 负责执行关联。业务结果由校验与验收记录确认。
 - `task.steer` 只有在 Runtime 持有当前轮次占用且原生 ID 匹配时才能发出。App Server 校验 `expectedTurnId`。
 
-## 7. AgentSession 与 SessionUse
+## 7. AgentSession 与会话占用
 
 ```text
 session_id, project_id, worker_id, task_id, codex_namespace, codex_thread_id
@@ -130,13 +127,13 @@ retention: retained | archived
 summary_artifact_id, last_verified_at
 ```
 
-AgentSession 保存归属和持久历史引用。先持久化创建意图，再用可靠的响应或关联证据登记 `codex_thread_id`。创建结果不明时保留 pending_ref 或 unknown 及原占用。相同 Codex 历史命名空间内，一个原生 thread 对应一个本地 Session。命名空间标识受管历史的作用域。
+AgentSession 保存归属和持久历史引用。先持久化创建意图，再用可靠的响应或关联证据登记 `codex_thread_id`。创建结果不明时保留 pending_ref 或 unknown 及原占用。满足[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)时，可关闭本地 Attempt，原创建结果仍记为未知。相同 Codex 历史命名空间内，一个原生 thread 对应一个本地 Session。命名空间标识受管历史的作用域。
 
-SessionUse 保存 `session_id, attempt_id, acquired_at, released_at`。同一 Session 最多一个未释放使用记录。暂时断线或线程未加载时，恢复用原归属和占用继续对账。业务结算及相关执行静止后释放 SessionUse，线程历史仍保留。
+未释放的 Attempt 通过 `session_id` 持有会话占用。同一 Session 最多一个未释放的 Attempt。暂时断线或线程未加载时，恢复用原归属和占用继续对账。Attempt 结算后释放占用，保留线程历史。
 
 ## 8. Assignment 与执行占用
 
-WorkerAssignment 保存 worker_id、task_id、acquired_at、released_at。Attempt、Turn、SessionUse 和 WorkspaceAccess 同样有显式占用。
+WorkerAssignment 保存 worker_id、task_id、acquired_at、released_at。Attempt、Turn 和 WorkspaceAccess 同样有显式占用。
 
 ```text
 acquire → 执行 / 等待决策 / 交付或停止未知 → 证据确认并结算 → release
@@ -148,7 +145,7 @@ acquire → 执行 / 等待决策 / 交付或停止未知 → 证据确认并结
 
 原生 thread 加载状态、turn 终态、item 和工具活动是 Observation。按已验证的命名空间与原生 ID 关联。连接代号只区分本地连接，PID、socket 路径和相似名称均不能单独确定任务归属。
 
-AgentApproval 关联本地 Task/Turn、原生 thread/turn、待响应请求的作用域和标识、请求内容引用与人工决定。Runtime 只回应当前连接上重新核实为有效的请求。异常断线时以持久记录和重新收到的请求或结果对账。运行中未登记或来自外部的输入触发 Hold，保留双方证据。
+AgentApproval 关联本地 Task/Turn、原生 thread/turn、待响应请求的作用域和标识、请求内容引用与人工决定。Runtime 只回应当前连接上重新核实为有效的请求。审批绑定具体工具动作和目标，回复前复核其权限范围。已拒绝、已结束或无法关联的请求保留实际结果。异常断线时以持久记录和重新收到的请求或结果对账。运行中未登记或来自外部的输入触发 Hold，保留双方证据。
 
 ## 10. Workspace 与 WorkspaceAccess
 
@@ -176,7 +173,7 @@ acquired_at, released_at, release_evidence_ref
 
 路径冲突在 Runtime 全局检查；外部编辑器/人工不受数据库锁约束。shared_read、isolated_worktree、exclusive_checkout、review_target 是策略，不同时充当权限枚举。默认不同 Writer Task 各有独立 worktree，exclusive_checkout 需要明确例外授权。
 
-Workspace retained 不代表 Access released。确认当前受管执行已静止才释放访问占用，否则禁止冲突执行或删除目录。只读任务观察到 diff 只能证明发生变化，不能直接归因给该任务。
+WorkspaceAccess 负责 Runtime 内的调度互斥，工具的实际读写边界由[生效的 Codex 权限](01-context-and-decisions.md#workspace-permissions)执行。目录可以在占用释放后继续保留。确认当前受管执行已静止才释放访问占用，否则禁止冲突执行或删除目录。只读任务观察到 diff 只能证明发生变化，不能直接归因给该任务。
 
 ## 11. ChangeSet、Result、Artifact、Summary
 
@@ -208,7 +205,7 @@ ExecutionHold 是轻量控制记录：owner_type/id、reason、source_observatio
 
 1. Worker 永久归属一个 Project。Session 永久归属其创建时的 Worker 和 Task。
 2. 每个 Worker 和 Task 最多一个未释放 assignment，每个 Task 最多一个未释放 Attempt，每个 Attempt 最多一个未释放 Turn。
-3. 每个原生 thread 在同一历史命名空间内唯一映射到一个 Session。每个 Session 最多一个未释放 SessionUse。
+3. 每个原生 thread 在同一历史命名空间内唯一映射到一个 Session。每个 Session 最多一个未释放的 Attempt。
 4. 同一 Turn 最多一个未澄清的发送。派发或停止未知期间保留相关占用。
 5. 同一物理路径最多一个受管写占用，验收证据绑定确定的代码版本。
 6. 业务终态、轮次终态、写入静止及资源保留独立记录。Worker unhealthy 时保留任务分配。

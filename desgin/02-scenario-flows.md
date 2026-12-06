@@ -19,7 +19,7 @@ sequenceDiagram
     participant F as Artifact Store
     Leader->>R: task.submit
     R->>DB: Task 和输入版本
-    R->>DB: assignment、Attempt、SessionUse、目录占用和意图
+    R->>DB: assignment、Attempt、目录占用和意图
     R->>C: thread/start
     C-->>R: threadId
     R->>DB: 登记 thread 归属
@@ -34,7 +34,7 @@ sequenceDiagram
     Note over DB,C: 保留会话历史、worktree 和证据
 ```
 
-创建响应结果不明时先核对 thread 归属。已验收且静止的任务可结束订阅并保留会话历史。
+派发前校验实际生效的沙箱权限。创建响应结果不明时先核对 thread 归属。已验收且静止的任务可结束订阅并保留会话历史。
 
 ### 1.3 Writer 与 Review/修复
 
@@ -65,7 +65,7 @@ flowchart LR
 | 前提 | 动作 |
 | --- | --- |
 | 当前轮次还在运行 | 人通过 `task.steer` 补话，指定预期 turn，不创建新轮次。 |
-| 当前轮次已结算，Task 未验收且策略相同 | 记录授权，通过 `task.follow_up` 在同一 thread 开新轮次。 |
+| 当前轮次已结算，Task 未验收且策略相同 | 记录授权。Writer 还须核实上一轮相关写入已静止，才通过 `task.follow_up` 在同一 thread 开新轮次。 |
 | 未验收，显式选择新会话或环境 | 先结算旧 Attempt，建立新 Attempt 和新 thread。 |
 | 原 Task 已验收 | 创建关联新 Task 和新 thread，显式引用旧结果、上下文或 ChangeSet。 |
 
@@ -87,16 +87,17 @@ Project 完成前展示未结算 Task，记录人对这些任务的明确决定�
 
 | 场景 | 行为 |
 | --- | --- |
-| 创建 thread 的响应丢失 | 保留创建未知和相关占用。只有可靠关联证据能登记归属，名称或 cwd 供排查使用。 |
+| 创建 thread 的响应丢失 | 暂停发送 prompt。能证明从未派发轮次且创建侧无未结算副作用时，按[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)释放占用。 |
 | 派发结果未知 | 按原 thread 查轮次、历史、动作和目录观察。没有充分证据时维持未知，排除迟到后才允许再次派发。 |
 | Runtime 断线或重启 | 独立 App Server 继续运行已提交且可继续的轮次。Rust 重连后按已知 ID 接回在途轮次或补收已完成的结果，再恢复新派发。 |
 | App Server 自己退出或重启 | 按历史核对原轮次。暂时无法确定停止或交付的执行继续占用，交给恢复流程。 |
+| 从旧 SQLite 备份恢复 | 隔离旧待发送项和审批，先只读核对外部事实，再逐项开放派发。 |
 | 出现外部输入 | 记录未知归属的原生输入、工具或轮次，冻结受影响的自动派发，等待人确认现场。 |
 | 结果格式错误或证据不匹配 | 保存候选结果和理由，按授权追问。捕获期间工作目录变化时标记不稳定。 |
 | 磁盘满或 Artifact 登记失败 | 冻结依赖该证据的新副作用，保留占用，展示受阻原因。恢复后按原动作对账。 |
 | Worker unhealthy | 保留原 assignment 和工作证据。恢复时先核对原 Task 和 Hold。 |
 
-新分配受活跃轮次、待结算占用和磁盘配额约束。容量不足期间继续观察在途工作并展示占用清单。[恢复顺序](06-runtime-architecture.md#recovery)
+新分配受活跃轮次、待结算占用和磁盘配额约束。容量不足期间暂停新派发，优先保留取消和结算的持久化空间。[容量设计](06-runtime-architecture.md)
 
 ## 4. 场景索引
 

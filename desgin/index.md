@@ -1,6 +1,6 @@
 # Agent Cluster 长期 Runtime 设计
 
-目标是用 Rust/Tokio 实现单机调度器，由独立驻留的 Codex App Server 执行任务。Rust Runtime 重启期间，已提交且可继续的轮次在 App Server 内继续执行。重连后接回原轮次或补收结果。人工通过 Runtime 查看历史、审批、补话和取消。当前 Python CLI 仍可作为行为对照，本文描述目标架构。
+目标是用 Rust/Tokio 实现单机调度器，由独立驻留的 Codex App Server 执行任务。Rust Runtime 重启期间，已提交且可继续的轮次在 App Server 内继续执行。重连后接回原轮次或补收结果。人工通过 Runtime 查看历史、审批、补话和取消。本文描述目标架构，运行验证状态见协议章。
 
 ```mermaid
 flowchart LR
