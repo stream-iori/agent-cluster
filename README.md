@@ -265,4 +265,4 @@ Herdr 协议测试使用本地 Unix Socket fake；真实集成测试应只在 He
 
 当前版本仅支持 macOS 前台运行，没有 daemon、SQLite、HTTP 服务、Windows 支持、自由的 Worker 间聊天或可执行 Profile hook。它不会自动删除 worktree，也不会自动 commit、merge、publish 或 deploy。这些边界用于保留人的决策权并避免把一个本地 Leader 工作协议扩张成新的通用 Orchestrator。
 
-面向长期运行、大量 Worker、持久化 Project 和故障恢复的新 Runtime 设计见 [desgin/index.md](desgin/index.md)。该目录描述目标架构，不代表当前 Python 实现已经具备这些能力。
+面向长期运行、大量 Worker、持久化 Project 和故障恢复的新 Runtime 设计见 [design/index.md](design/index.md)。该目录描述目标架构，不代表当前 Python 实现已经具备这些能力。
