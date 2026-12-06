@@ -18,6 +18,7 @@ const FOLLOW_UP_HELP: &str = "First change.\nFollow-up example.\n";
 
 #[derive(Clone, Copy)]
 enum Reply {
+    Interactive,
     First,
     FollowUp,
     Invalid,
@@ -302,7 +303,7 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
     send(&mut socket, json!({
         "id": thread["id"], "result": {
             "thread": {"id": thread_id}, "sandbox": {"type": "readOnly", "networkAccess": false},
-            "approvalPolicy": "never"
+            "approvalPolicy": "never", "model": "test-model"
         }
     })).await;
     let request = receive(&mut socket, "turn/start").await;
@@ -314,7 +315,9 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
     );
 
     let payload = match reply {
-        Reply::First => json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT}),
+        Reply::Interactive | Reply::First => {
+            json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT})
+        }
         Reply::FollowUp => {
             let input = request["params"]["input"][0]["text"].as_str().unwrap();
             assert!(input.contains(FIRST_HELP.trim()));
@@ -330,12 +333,37 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
             return;
         }
     };
-    send(&mut socket, json!({
+    if matches!(reply, Reply::Interactive) {
+        assert_eq!(request["params"]["collaborationMode"]["mode"], "plan");
+        send(
+            &mut socket,
+            json!({"id":"choice","method":"item/tool/requestUserInput","params":{
+            "threadId":thread_id,"turnId":turn_id,"itemId":"question","isBlocking":true,
+            "questions":[{"id":"format","options":[{"label":"JSON"}]}]}}),
+        )
+        .await;
+        send(&mut socket, turn_result(&request, &turn_id)).await;
+        assert_eq!(
+            read(&mut socket).await,
+            json!({"id":"choice","result":{"answers":{"format":{"answers":["JSON"]}}}})
+        );
+        send(&mut socket,json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":"choice"}})).await;
+        send(&mut socket,json!({"id":42,"method":"item/commandExecution/requestApproval","params":{
+            "threadId":thread_id,"turnId":turn_id,"itemId":"shell","availableDecisions":["accept","cancel"]
+        }})).await;
+        assert_eq!(
+            read(&mut socket).await,
+            json!({"id":42,"result":{"decision":"cancel"}})
+        );
+        send(&mut socket,json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":42}})).await;
+    } else {
+        send(&mut socket, json!({
         "id": request["id"], "method": "item/tool/requestUserInput", "params": {"threadId": thread_id},
     })).await;
-    let denied = read(&mut socket).await;
-    assert_eq!(denied["id"], request["id"]);
-    assert!(denied["error"].is_object());
+        let denied = read(&mut socket).await;
+        assert_eq!(denied["id"], request["id"]);
+        assert!(denied["error"].is_object());
+    }
     send(&mut socket, terminal(&thread_id, "some-other-turn")).await;
     let item = json!({
         "method": "item/completed", "params": {
@@ -346,7 +374,9 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
     send(&mut socket, item.clone()).await;
     send(&mut socket, item).await;
     send(&mut socket, terminal(&thread_id, &turn_id)).await;
-    send(&mut socket, turn_result(&request, &turn_id)).await;
+    if !matches!(reply, Reply::Interactive) {
+        send(&mut socket, turn_result(&request, &turn_id)).await;
+    }
 }
 
 fn turn_result(request: &Value, turn_id: &str) -> Value {
@@ -561,10 +591,7 @@ async fn serve_recovery_connection(
     receive(&mut socket, "initialized").await;
     let read_thread = receive(&mut socket, "thread/read").await;
     assert_eq!(read_thread["params"]["threadId"], "thread-0");
-    let active = matches!(
-        reply,
-        RecoveryReply::ResumeRace | RecoveryReply::PendingHuman
-    );
+    let active = matches!(reply, RecoveryReply::PendingHuman);
     let mut thread = json!({"id": "thread-0", "cwd": workspace, "ephemeral": false,
         "status": {"type": if active { "active" } else { "idle" }}});
     send(
@@ -584,6 +611,21 @@ async fn serve_recovery_connection(
                 json!({"id": list["id"], "result": {"data": [running_turn]}}),
             )
             .await;
+            if matches!(reply, RecoveryReply::ResumeRace) {
+                let refreshed = receive(&mut socket, "thread/read").await;
+                thread["status"]["type"] = json!("active");
+                send(
+                    &mut socket,
+                    json!({"id": refreshed["id"], "result": {"thread": thread}}),
+                )
+                .await;
+                let refreshed = receive(&mut socket, "thread/turns/list").await;
+                send(
+                    &mut socket,
+                    json!({"id": refreshed["id"], "result": {"data": [running_turn]}}),
+                )
+                .await;
+            }
             let resume = receive(&mut socket, "thread/resume").await;
             assert_eq!(resume["params"]["threadId"], "thread-0");
             if matches!(reply, RecoveryReply::PendingHuman) {
@@ -678,4 +720,95 @@ async fn serve_recovery_connection(
             send(&mut socket, json!({"id": list["id"], "error":{"code": -32603, "message":"history unavailable"}})).await;
         }
     }
+}
+
+#[tokio::test]
+async fn answers_an_early_request_once_and_preserves_worker_occupancy() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::Interactive]);
+    let spec_file = fixture.root.join("interactive.json");
+    let competing = fixture.root.join("competing.json");
+    fs::write(&spec_file, fixture.spec("interactive").to_string()).unwrap();
+    fs::write(&competing, fixture.spec("competing").to_string()).unwrap();
+    let mut command = fixture.command();
+    command
+        .args([
+            "task",
+            "run",
+            "--timeout-seconds",
+            "12",
+            "--interactive",
+            "--socket",
+        ])
+        .arg(&fixture.socket)
+        .arg("--spec")
+        .arg(spec_file);
+    let run = tokio::spawn(async move { command.output().await.unwrap() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let (task, request) = loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        if let Ok(db) = rusqlite::Connection::open_with_flags(
+            fixture.state.join("runtime.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) && let Ok(pair) =
+            db.query_row("SELECT task_id,request_id FROM human_requests", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+        {
+            break pair;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let rejected = fixture
+        .command()
+        .args(["task", "run", "--socket"])
+        .arg(&fixture.socket)
+        .arg("--spec")
+        .arg(competing)
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+    let answers = fixture.root.join("answers.json");
+    fs::write(&answers, r#"{"format":{"answers":["JSON"]}}"#).unwrap();
+    let args = [
+        "input",
+        "respond",
+        &request,
+        "--answers-file",
+        answers.to_str().unwrap(),
+    ];
+    assert_eq!(json_output(fixture.cli(&args).await)["state"], "queued");
+    assert!(!fixture.cli(&args).await.status.success());
+    let approval = loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let approvals = json_output(fixture.cli(&["task", "approvals", &task]).await);
+        if let Some(approval) = approvals.as_array().and_then(|items| items.first()) {
+            break approval["request_id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(
+        !fixture
+            .cli(&["approval", "respond", &approval, "--decision", "accept"])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["approval", "respond", &approval, "--decision", "decline"])
+                .await
+        )["state"],
+        "queued"
+    );
+    let result = json_output(run.await.unwrap());
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["turn_id"], "turn-0");
+    assert_eq!(
+        json_output(fixture.cli(&["task", "input-requests", &task]).await)[0]["state"],
+        "sent_closed"
+    );
+    server.await.unwrap();
 }

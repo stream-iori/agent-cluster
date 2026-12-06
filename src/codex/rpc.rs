@@ -10,6 +10,8 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 pub(super) struct RpcConnection {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
+    pub(super) connection_id: String,
+    interactive_thread: Option<String>,
     recovery_thread: Option<String>,
 }
 
@@ -24,8 +26,14 @@ impl RpcConnection {
         Ok(Self {
             socket,
             next_id: 1,
+            connection_id: uuid::Uuid::new_v4().to_string(),
+            interactive_thread: None,
             recovery_thread: None,
         })
+    }
+
+    pub(super) fn interactive(&mut self, thread_id: &str) {
+        self.interactive_thread = Some(thread_id.to_owned());
     }
 
     pub(super) fn observe_only(&mut self, thread_id: &str) {
@@ -90,6 +98,14 @@ impl RpcConnection {
                     let message: Value =
                         serde_json::from_str(&text).context("invalid App Server JSON")?;
                     if let (Some(_), Some(id)) = (message.get("method"), message.get("id")) {
+                        if human_method(&message)
+                            && self.interactive_thread.as_deref().is_some_and(|thread| {
+                                message.pointer("/params/threadId").and_then(Value::as_str)
+                                    == Some(thread)
+                            })
+                        {
+                            return Ok(message);
+                        }
                         if let Some(thread_id) = &self.recovery_thread {
                             if message
                                 .pointer("/params/threadId")
@@ -127,3 +143,15 @@ impl std::fmt::Display for PendingRequest {
 }
 
 impl std::error::Error for PendingRequest {}
+
+pub(super) fn human_method(message: &Value) -> bool {
+    (message["id"].is_i64() || message["id"].is_string())
+        && matches!(
+            message["method"].as_str(),
+            Some(
+                "item/tool/requestUserInput"
+                    | "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+            )
+        )
+}

@@ -21,9 +21,11 @@ pub(crate) async fn recover(
     if status.finished_at_ms.is_some() {
         return Ok(status);
     }
-    let Some(lock) = store.try_lock_runner()? else {
+    let Some(lock) = store.try_lock_runner(&status.worker_id)? else {
         return store.status(task_id);
     };
+    store.stale_requests(task_id)?;
+    super::settle_unsent_cancel(store, task_id)?;
     let task = store.task(task_id)?;
     if task.view.finished_at_ms.is_some() {
         return Ok(task.view);
@@ -89,22 +91,51 @@ async fn reattach(
     }
     let result = timeout(wait, async {
         let socket = private_socket(socket)?;
-        let mut codex = timeout(CONTROL_TIMEOUT, Codex::connect(&socket)).await??;
+        let mut codex =
+            timeout(CONTROL_TIMEOUT, Codex::connect(&socket, saved.interactive)).await??;
         ensure!(
             codex.codex_home.as_ref() == Some(&saved.codex_home),
             "Codex history home differs from the recorded task"
         );
-        let active = codex.inspect_thread(thread, &saved.workspace).await?;
+        let metadata_deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
         let mut known = StartedTurn::known(turn);
-        let snapshot = codex
-            .read_turn(thread, &mut known, &saved.workspace)
-            .await?;
-        if snapshot["status"] != "inProgress" {
-            return read_terminal(store, task_id, &mut codex, thread, &mut known, &snapshot).await;
+        loop {
+            let active = codex.inspect_thread(thread, &saved.workspace).await?;
+            let snapshot = codex
+                .read_turn(thread, &mut known, &saved.workspace)
+                .await?;
+            if snapshot["status"] != "inProgress" {
+                return read_terminal(
+                    store,
+                    task_id,
+                    &mut codex,
+                    thread,
+                    &mut known,
+                    &snapshot,
+                    saved.writer,
+                )
+                .await;
+            }
+            if active {
+                break;
+            }
+            // Thread metadata and turn history can advance at different times.
+            ensure!(
+                tokio::time::Instant::now() < metadata_deadline,
+                "recorded turn lacks evidence of active execution"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
-        ensure!(active, "recorded turn lacks evidence of active execution");
-        let mut subscribed = codex.subscribe_turn(thread, turn, &saved.workspace).await?;
+        let mut subscribed = codex
+            .subscribe_turn(
+                thread,
+                turn,
+                &saved.workspace,
+                saved.writer,
+                saved.interactive,
+            )
+            .await?;
         let snapshot = codex
             .read_turn(thread, &mut subscribed, &saved.workspace)
             .await?;
@@ -116,41 +147,65 @@ async fn reattach(
                 thread,
                 &mut subscribed,
                 &snapshot,
+                saved.writer,
             )
             .await;
         }
 
         subscribed.include_history(thread, &snapshot)?;
         store.mark_recovery_observation(task_id, "inProgress", None, None)?;
-        let terminal = codex.wait_for_turn(thread, subscribed).await?;
-        if terminal.status == "completed" && terminal.output.is_none() {
+        store.retry_interrupt(task_id)?;
+        let terminal = codex
+            .wait_for_turn(thread, subscribed, store, task_id)
+            .await?;
+        if saved.writer
+            || (terminal.status == "completed"
+                && terminal.output.is_none()
+                && !store.cancellation_requested(task_id)?)
+        {
             store.mark_recovery_observation(
                 task_id,
-                "completed",
+                &terminal.status,
                 Some("settlement_pending"),
-                Some("Waiting for final output from history"),
+                Some("Waiting for terminal evidence from history"),
             )?;
             let snapshot = codex
                 .read_turn(thread, &mut known, &saved.workspace)
                 .await?;
             ensure!(
-                snapshot["status"] == "completed",
+                snapshot["status"] == terminal.status,
                 "terminal event and turn history disagree"
             );
-            return read_terminal(store, task_id, &mut codex, thread, &mut known, &snapshot).await;
+            return read_terminal(
+                store,
+                task_id,
+                &mut codex,
+                thread,
+                &mut known,
+                &snapshot,
+                saved.writer,
+            )
+            .await;
         }
         Ok(terminal)
     })
     .await;
 
+    store.stale_requests(task_id)?;
     match result {
-        Ok(Ok(completed)) if completed.status == "completed" && completed.output.is_none() => store
-            .mark_recovery_observation(
+        Ok(Ok(completed))
+            if !saved.writer
+                && completed.status == "completed"
+                && completed.output.is_none()
+                && !store.cancellation_requested(task_id)? =>
+        {
+            store.mark_recovery_observation(
                 task_id,
                 "completed",
                 Some("settlement_pending"),
                 Some("Final structured output is not available in history yet"),
-            ),
+            )
+        }
         Ok(Ok(completed)) => {
             let recorded = store.task(task_id)?.view.native_status;
             if recorded.as_deref() == Some("completed") && completed.status != "completed" {
@@ -160,7 +215,14 @@ async fn reattach(
                     "Reported terminal status conflicts with the recorded completion",
                 );
             }
-            settle_terminal(store, task_id, &workspace, saved.before, completed)
+            settle_terminal(
+                store,
+                task_id,
+                &workspace,
+                saved.before,
+                saved.writer,
+                completed,
+            )
         }
         Ok(Err(error)) if error.downcast_ref::<PendingRequest>().is_some() => {
             store.hold(task_id, "waiting_user_decision", &format!("{error:#}"))
@@ -177,6 +239,7 @@ async fn read_terminal(
     thread: &str,
     turn: &mut StartedTurn,
     snapshot: &serde_json::Value,
+    writer: bool,
 ) -> Result<CompletedTurn> {
     if snapshot["status"] == "completed" {
         store.mark_recovery_observation(
@@ -185,6 +248,14 @@ async fn read_terminal(
             Some("settlement_pending"),
             Some("Checking final output from history"),
         )?;
+    }
+    if writer {
+        let mut completed = crate::codex::writer_terminal_from_history(snapshot)?;
+        completed.output = None;
+        return Ok(completed);
+    }
+    if store.cancellation_requested(task_id)? {
+        return crate::codex::writer_terminal_from_history(snapshot);
     }
     codex.terminal_from_history(thread, turn, snapshot).await
 }

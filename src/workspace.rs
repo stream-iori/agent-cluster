@@ -90,6 +90,10 @@ impl Workspace {
     pub fn settle(&self, settlement: &Settlement) -> Result<Vec<u8>> {
         let current = self.read_files()?;
         ensure!(
+            !settlement.writer || current == settlement.edits,
+            "Writer files changed after capture"
+        );
+        ensure!(
             (current.help_text == settlement.before.help_text
                 || current.help_text == settlement.edits.help_text)
                 && (current.prompt_text == settlement.before.prompt_text
@@ -143,6 +147,7 @@ impl Workspace {
                 "-z",
                 "--no-renames",
                 "--untracked-files=all",
+                "--ignored=matching",
             ],
         )?;
         for entry in status

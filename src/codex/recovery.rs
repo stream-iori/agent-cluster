@@ -37,7 +37,12 @@ impl Codex {
         thread_id: &str,
         turn_id: &str,
         workspace: &Path,
+        writer: bool,
+        interactive: bool,
     ) -> Result<StartedTurn> {
+        if interactive {
+            self.rpc.interactive(thread_id);
+        }
         let mut turn = StartedTurn {
             id: turn_id.to_owned(),
             buffered: Vec::new(),
@@ -54,13 +59,8 @@ impl Codex {
             .await?;
         verify_thread(&result, thread_id, workspace)?;
         ensure!(
-            result.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly")
-                && result
-                    .pointer("/sandbox/networkAccess")
-                    .and_then(Value::as_bool)
-                    == Some(false)
-                && result.get("approvalPolicy").and_then(Value::as_str) == Some("never"),
-            "resumed thread did not confirm the recorded read-only policy"
+            super::confirms_policy(&result, workspace, writer, interactive),
+            "resumed thread did not confirm the recorded execution policy"
         );
         Ok(turn)
     }
@@ -212,8 +212,17 @@ impl Codex {
                 message.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
                     && matches!(
                         message.get("method").and_then(Value::as_str),
-                        Some("item/completed" | "turn/started" | "turn/completed")
+                        Some(
+                            "item/started"
+                                | "item/completed"
+                                | "turn/started"
+                                | "turn/completed"
+                                | "serverRequest/resolved"
+                        )
                     )
+                    || super::rpc::human_method(message)
+                        && message.pointer("/params/threadId").and_then(Value::as_str)
+                            == Some(thread_id)
             })
             .await?;
         ensure!(

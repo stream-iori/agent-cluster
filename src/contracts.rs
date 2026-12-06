@@ -13,6 +13,10 @@ pub const MAX_EVALUATION_BYTES: usize = 128 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct TaskSpec {
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub writer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interactive: bool,
     pub goal: String,
     pub repo: PathBuf,
     pub base_commit: String,
@@ -62,8 +66,14 @@ impl FileEdits {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Settlement {
+    #[serde(default)]
+    pub writer: bool,
     pub before: FileEdits,
     pub edits: FileEdits,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub fn validate_text(text: &str, field: &str) -> Result<()> {

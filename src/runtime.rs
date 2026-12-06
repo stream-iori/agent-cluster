@@ -23,29 +23,30 @@ pub async fn run(
     spec: &TaskSpec,
     socket: &Path,
     namespace: &str,
+    worker: &str,
     turn_timeout: Duration,
 ) -> Result<TaskStatus> {
     let spec_json = serde_json::to_string(spec)?;
     let spec_hash = sha256(spec_json.as_bytes());
     if let Some(task) = store.by_submission(&spec.idempotency_key)? {
-        verify_spec(&task, &spec_hash)?;
+        verify_spec(&task, &spec_hash, worker)?;
         if task.phase != "settling" {
             return store.status(&task.view.task_id);
         }
     }
 
-    let Some(runner_lock) = store.try_lock_runner()? else {
+    let Some(runner_lock) = store.try_lock_runner(worker)? else {
         let task = store
             .by_submission(&spec.idempotency_key)?
             .context("another task is using this Runtime")?;
-        verify_spec(&task, &spec_hash)?;
+        verify_spec(&task, &spec_hash, worker)?;
         return store.status(&task.view.task_id);
     };
 
     // Read the record again while holding the runner lock. A prior invocation may
     // have finished, or fallen out of the connection while we acquired it.
     if let Some(task) = store.by_submission(&spec.idempotency_key)? {
-        verify_spec(&task, &spec_hash)?;
+        verify_spec(&task, &spec_hash, worker)?;
         let task_id = &task.view.task_id;
         if task.phase == "settling" {
             resume_settlement(store, &task)?;
@@ -59,7 +60,7 @@ pub async fn run(
         "history namespace must not be empty"
     );
     let socket = private_socket(socket)?;
-    let task_id = store.create_task(spec, &spec_json, &spec_hash)?;
+    let task_id = store.create_task(spec, &spec_json, &spec_hash, worker)?;
     execute(store, &task_id, spec, &socket, namespace, turn_timeout).await?;
     Ok(store.task(&task_id)?.view)
 }
@@ -76,7 +77,7 @@ async fn execute(
         Ok(prepared) => prepared,
         Err(error) => return store.fail(task_id, &format!("Preparation failed: {error:#}"), None),
     };
-    let mut codex = match timeout(CONTROL_TIMEOUT, Codex::connect(socket)).await {
+    let mut codex = match timeout(CONTROL_TIMEOUT, Codex::connect(socket, spec.interactive)).await {
         Ok(Ok(client)) => client,
         Ok(Err(error)) => {
             return store.fail(task_id, &format!("Connection failed: {error:#}"), None);
@@ -91,9 +92,16 @@ async fn execute(
         codex_home,
         workspace: workspace.path.clone(),
         before,
+        writer: spec.writer,
+        interactive: spec.interactive,
     };
     store.start_thread_creation(task_id, &workspace.repo)?;
-    let thread = match timeout(CONTROL_TIMEOUT, codex.create_thread(&workspace.path)).await {
+    let thread = match timeout(
+        CONTROL_TIMEOUT,
+        codex.create_thread(&workspace.path, spec.writer, spec.interactive),
+    )
+    .await
+    {
         Ok(Ok(thread)) => thread,
         Ok(Err(error)) => {
             return store.hold(task_id, "thread_creation_unknown", &format!("{error:#}"));
@@ -106,22 +114,30 @@ async fn execute(
             );
         }
     };
-    if !thread.read_only {
+    if !thread.policy_confirmed {
         return store.fail(
             task_id,
-            "App Server did not confirm a fresh read-only thread",
+            "App Server did not confirm the requested sandbox and approval policy",
             None,
         );
     }
     if let Err(error) = store.bind_thread(task_id, &thread.id) {
         return store.hold(task_id, "thread_identity_conflict", &format!("{error:#}"));
     }
-    store.start_dispatch(task_id, &recovery)?;
+    if !store.start_dispatch(task_id, &recovery)? {
+        return store.finish_cancellation(task_id, None);
+    }
 
     let deadline = Instant::now() + turn_timeout;
     let started = match timeout_at(
         deadline,
-        codex.start_turn(&thread.id, &workspace.path, &prompt),
+        codex.start_turn(
+            &thread,
+            &workspace.path,
+            &prompt,
+            spec.writer,
+            spec.interactive,
+        ),
     )
     .await
     {
@@ -136,7 +152,13 @@ async fn execute(
         }
     };
     store.bind_turn(task_id, &started.id)?;
-    let completed = match timeout_at(deadline, codex.wait_for_turn(&thread.id, started)).await {
+    let result = timeout_at(
+        deadline,
+        codex.wait_for_turn(&thread.id, started, store, task_id),
+    )
+    .await;
+    store.stale_requests(task_id)?;
+    let completed = match result {
         Ok(Ok(completed)) => completed,
         Ok(Err(error)) => return store.hold(task_id, "execution_unknown", &format!("{error:#}")),
         Err(_) => {
@@ -147,7 +169,14 @@ async fn execute(
             );
         }
     };
-    settle_terminal(store, task_id, &workspace, recovery.before, completed)
+    settle_terminal(
+        store,
+        task_id,
+        &workspace,
+        recovery.before,
+        recovery.writer,
+        completed,
+    )
 }
 
 fn settle_terminal(
@@ -155,8 +184,20 @@ fn settle_terminal(
     task_id: &str,
     workspace: &Workspace,
     before: FileEdits,
+    writer: bool,
     completed: CompletedTurn,
 ) -> Result<()> {
+    if writer && !completed.writer_quiet {
+        return store.mark_recovery_observation(
+            task_id,
+            &completed.status,
+            Some("writer_stop_unverified"),
+            Some("Writer tool history does not establish that writes stopped"),
+        );
+    }
+    if store.cancellation_requested(task_id)? {
+        return store.finish_cancellation(task_id, Some(&completed.status));
+    }
     if completed.status != "completed" {
         let reason = completed
             .error
@@ -164,8 +205,15 @@ fn settle_terminal(
         return store.fail(task_id, &reason, Some(&completed.status));
     }
 
-    let edits = match output_edits(completed.output.as_deref(), &before) {
+    let edits = match if writer {
+        workspace.read_files()
+    } else {
+        output_edits(completed.output.as_deref(), &before)
+    } {
         Ok(edits) => edits,
+        Err(error) if writer => {
+            return store.hold(task_id, "workspace_changed", &format!("{error:#}"));
+        }
         Err(error) => {
             return store.fail(
                 task_id,
@@ -175,7 +223,7 @@ fn settle_terminal(
         }
     };
     match workspace.read_files() {
-        Ok(current) if current == before => {}
+        Ok(current) if &current == if writer { &edits } else { &before } => {}
         Ok(_) => {
             return store.hold(
                 task_id,
@@ -185,8 +233,17 @@ fn settle_terminal(
         }
         Err(error) => return store.hold(task_id, "workspace_changed", &format!("{error:#}")),
     }
-    let settlement = Settlement { before, edits };
-    store.begin_settlement(task_id, &settlement)?;
+    if writer && before == edits {
+        return store.fail(task_id, "Writer made no changes", Some("completed"));
+    }
+    let settlement = Settlement {
+        before,
+        edits,
+        writer,
+    };
+    if !store.begin_settlement(task_id, &settlement)? {
+        return store.finish_cancellation(task_id, Some("completed"));
+    }
     finish(store, task_id, workspace, &settlement)
 }
 
@@ -245,6 +302,17 @@ fn prepare(
         ),
         input
     );
+    let prompt = if spec.writer {
+        format!(
+            "Use apply_patch directly to edit only help.txt and prompt.md in this worktree. Do not use shell commands, background tools or subagents. Keep unaffected content. Task data: {input}"
+        )
+    } else if spec.interactive {
+        format!(
+            "If you need a decision, call request_user_input and wait for the reply before returning the required JSON. {prompt}"
+        )
+    } else {
+        prompt
+    };
     Ok((workspace, before, prompt))
 }
 
@@ -282,9 +350,9 @@ fn finish(
     }
 }
 
-fn verify_spec(task: &RecordedTask, spec_hash: &str) -> Result<()> {
+fn verify_spec(task: &RecordedTask, spec_hash: &str, worker: &str) -> Result<()> {
     ensure!(
-        task.spec_hash == spec_hash,
+        task.spec_hash == spec_hash && task.view.worker_id == worker,
         "idempotency key already belongs to task {} with a different spec",
         task.view.task_id
     );
@@ -303,4 +371,24 @@ fn private_socket(path: &Path) -> Result<PathBuf> {
         "use a dedicated App Server socket inside a private directory (0700)"
     );
     Ok(path)
+}
+
+pub(crate) fn cancel(store: &mut Store, task_id: &str) -> Result<TaskStatus> {
+    let status = store.request_cancel(task_id)?;
+    if status.finished_at_ms.is_none()
+        && let Some(_lock) = store.try_lock_runner(&status.worker_id)?
+    {
+        settle_unsent_cancel(store, task_id)?;
+    }
+    store.status(task_id)
+}
+
+fn settle_unsent_cancel(store: &mut Store, task_id: &str) -> Result<()> {
+    let task = store.task(task_id)?;
+    if matches!(task.phase.as_str(), "preparing" | "thread_ready")
+        && store.cancellation_requested(task_id)?
+    {
+        store.finish_cancellation(task_id, None)?;
+    }
+    Ok(())
 }

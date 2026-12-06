@@ -3,7 +3,7 @@ mod rpc;
 
 pub(crate) use self::rpc::PendingRequest;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -18,7 +18,8 @@ pub struct Codex {
 
 pub struct Thread {
     pub id: String,
-    pub read_only: bool,
+    pub policy_confirmed: bool,
+    model: Option<String>,
 }
 
 pub struct StartedTurn {
@@ -30,20 +31,17 @@ pub struct CompletedTurn {
     pub status: String,
     pub output: Option<String>,
     pub error: Option<String>,
+    pub writer_quiet: bool,
 }
 
 impl Codex {
-    pub async fn connect(path: &Path) -> Result<Self> {
+    pub async fn connect(path: &Path, interactive: bool) -> Result<Self> {
         let mut rpc = RpcConnection::open(path).await?;
-        let request = rpc
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name": "agent_cluster", "title": "Agent Cluster",
-                                   "version": env!("CARGO_PKG_VERSION")}
-                }),
-            )
-            .await?;
+        let mut initialize = json!({"clientInfo": {"name": "agent_cluster", "title": "Agent Cluster", "version": env!("CARGO_PKG_VERSION")}});
+        if interactive {
+            initialize["capabilities"] = json!({"experimentalApi":true});
+        }
+        let request = rpc.request("initialize", initialize).await?;
         let (identity, _) = rpc
             .response(request, |_| false)
             .await
@@ -60,14 +58,17 @@ impl Codex {
         })
     }
 
-    pub async fn create_thread(&mut self, cwd: &Path) -> Result<Thread> {
-        let request = self
-            .rpc
-            .request(
-                "thread/start",
-                json!({"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never"}),
-            )
-            .await?;
+    pub async fn create_thread(
+        &mut self,
+        cwd: &Path,
+        writer: bool,
+        interactive: bool,
+    ) -> Result<Thread> {
+        let mut params = json!({"cwd": cwd, "sandbox": if writer {"workspace-write"} else {"read-only"}, "approvalPolicy": approval_policy(writer, interactive)});
+        if writer {
+            params["config"] = json!({"sandbox_workspace_write": {"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false}});
+        }
+        let request = self.rpc.request("thread/start", params).await?;
         let (result, _) = self
             .rpc
             .response(request, |_| false)
@@ -75,12 +76,8 @@ impl Codex {
             .context("create Codex thread")?;
         Ok(Thread {
             id: required_id(&result, "/thread/id")?,
-            read_only: result.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly")
-                && result
-                    .pointer("/sandbox/networkAccess")
-                    .and_then(Value::as_bool)
-                    == Some(false)
-                && result.get("approvalPolicy").and_then(Value::as_str) == Some("never")
+            model: result["model"].as_str().map(str::to_owned),
+            policy_confirmed: confirms_policy(&result, cwd, writer, interactive)
                 && result
                     .pointer("/thread/status/type")
                     .and_then(Value::as_str)
@@ -90,36 +87,47 @@ impl Codex {
 
     pub async fn start_turn(
         &mut self,
-        thread_id: &str,
+        thread: &Thread,
         cwd: &Path,
         prompt: &str,
+        writer: bool,
+        interactive: bool,
     ) -> Result<StartedTurn> {
-        let request = self.rpc
-            .request(
-                "turn/start",
-                json!({
-                    "threadId": thread_id,
-                    "cwd": cwd,
-                    "input": [{"type": "text", "text": prompt}],
-                    "approvalPolicy": "never",
-                    "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
-                    "outputSchema": {
-                        "type": "object",
-                        "properties": {"help_text": {"type": "string"}, "prompt_text": {"type": "string"}},
-                        "required": ["help_text", "prompt_text"],
-                        "additionalProperties": false
-                    }
-                }),
-            )
-            .await?;
+        let thread_id = &thread.id;
+        if interactive {
+            self.rpc.interactive(thread_id);
+        }
+        let sandbox = if writer {
+            json!({"type":"workspaceWrite","writableRoots":[cwd],"excludeSlashTmp":true,"excludeTmpdirEnvVar":true,"networkAccess":false})
+        } else {
+            json!({"type":"readOnly","networkAccess":false})
+        };
+        let mut params = json!({"threadId":thread_id,"cwd":cwd,"input":[{"type":"text","text":prompt}],
+            "approvalPolicy":approval_policy(writer,interactive),"sandboxPolicy":sandbox});
+        if !writer {
+            params["outputSchema"] = json!({"type":"object","properties":{"help_text":{"type":"string"},"prompt_text":{"type":"string"}},"required":["help_text","prompt_text"],"additionalProperties":false});
+            if interactive {
+                params["collaborationMode"] = json!({"mode":"plan","settings":{"model":thread.model.as_deref().context("thread did not report a model")?}});
+            }
+        }
+        let request = self.rpc.request("turn/start", params).await?;
         let (result, buffered) = self
             .rpc
             .response(request, |message| {
                 message.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
                     && matches!(
                         message.get("method").and_then(Value::as_str),
-                        Some("turn/started" | "turn/completed" | "item/completed")
+                        Some(
+                            "turn/started"
+                                | "turn/completed"
+                                | "item/started"
+                                | "item/completed"
+                                | "serverRequest/resolved"
+                        )
                     )
+                    || rpc::human_method(message)
+                        && message.pointer("/params/threadId").and_then(Value::as_str)
+                            == Some(thread_id)
             })
             .await
             .context("start Codex turn")?;
@@ -133,22 +141,100 @@ impl Codex {
         &mut self,
         thread_id: &str,
         started: StartedTurn,
+        store: &crate::store::Store,
+        task_id: &str,
     ) -> Result<CompletedTurn> {
         let mut buffered = started.buffered.into_iter();
         let mut answers = Answers::default();
+        let mut controls = tokio::time::interval(std::time::Duration::from_millis(100));
+        let mut interrupt = None;
+        let mut file_changes = HashMap::new();
         loop {
             let message = match buffered.next() {
                 Some(notification) => notification,
-                None => self.rpc.receive().await?,
+                None => tokio::select! {
+                    biased;
+                    message = self.rpc.receive() => message?,
+                    _ = controls.tick() => {
+                        if store.claim_interrupt(task_id)? {
+                            interrupt = Some(self.rpc.request("turn/interrupt", json!({
+                                "threadId": thread_id, "turnId": started.id,
+                            })).await?);
+                        }
+                        if let Some((id, reply)) = store.next_reply(task_id, &self.rpc.connection_id)? {
+                            self.rpc.send(reply).await?;
+                            store.mark_reply_sent(&id)?;
+                        }
+                        continue;
+                    }
+                },
             };
+            if interrupt.is_some() && message.get("id").and_then(Value::as_u64) == interrupt {
+                if message.get("error").is_some() {
+                    store.hold(
+                        task_id,
+                        "cancel_uncertain",
+                        "App Server reported an interrupt error",
+                    )?;
+                }
+                interrupt = None;
+                continue;
+            }
             if message.pointer("/params/threadId").and_then(Value::as_str) != Some(thread_id) {
                 continue;
             }
+            if rpc::human_method(&message) && message["params"]["turnId"] == started.id {
+                let params = &message["params"];
+                let Some(item_id) = params["itemId"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let allowed = message["method"] == "item/fileChange/requestApproval"
+                    && params["grantRoot"].is_null()
+                    && file_changes.get(item_id).is_some_and(|v| *v);
+                store.record_request(task_id, &self.rpc.connection_id, &message, allowed)?;
+                continue;
+            }
             match message.get("method").and_then(Value::as_str) {
+                Some("serverRequest/resolved") => {
+                    store.close_request(&self.rpc.connection_id, &message["params"]["requestId"])?
+                }
                 Some("turn/started") => ensure!(
                     required_id(&message, "/params/turn/id")? == started.id,
                     "App Server started a different turn from its acknowledgement"
                 ),
+                Some("item/started")
+                    if message.pointer("/params/turnId").and_then(Value::as_str)
+                        == Some(&started.id) =>
+                {
+                    if let Some(item) = message.pointer("/params/item") {
+                        answers.observe(item, false);
+                        if item["type"] == "fileChange"
+                            && let Some(id) = item["id"].as_str()
+                        {
+                            let saved = store
+                                .recovery_context(task_id)?
+                                .context("missing task workspace")?;
+                            let workspace = saved.workspace;
+                            let allowed = saved.writer
+                                && item["changes"].as_array().is_some_and(|changes| {
+                                    !changes.is_empty()
+                                        && changes.iter().all(|change| {
+                                            change["kind"]["type"] == "update"
+                                                && change["kind"]["move_path"].is_null()
+                                                && change["kind"]["movePath"].is_null()
+                                                && change["path"].as_str().is_some_and(|path| {
+                                                    ["help.txt", "prompt.md"].iter().any(|name| {
+                                                        path == *name
+                                                            || Path::new(path)
+                                                                == workspace.join(name)
+                                                    })
+                                                })
+                                        })
+                                });
+                            file_changes.insert(id.to_owned(), allowed);
+                        }
+                    }
+                }
                 Some("item/completed")
                     if message.pointer("/params/turnId").and_then(Value::as_str)
                         == Some(&started.id) =>
@@ -182,12 +268,40 @@ fn required_id(value: &Value, pointer: &str) -> Result<String> {
 #[derive(Default)]
 struct Answers {
     seen: HashSet<String>,
+    pending_writes: HashSet<String>,
+    unsafe_tool: bool,
+    observed: bool,
     final_answer: Option<String>,
     unphased: Option<String>,
 }
 
 impl Answers {
+    fn observe(&mut self, item: &Value, finished: bool) {
+        self.observed = true;
+        match item["type"].as_str() {
+            Some("userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction") => {}
+            Some("fileChange") => {
+                if let Some(id) = item["id"].as_str() {
+                    if finished
+                        && matches!(
+                            item["status"].as_str(),
+                            Some("completed" | "failed" | "declined")
+                        )
+                    {
+                        self.pending_writes.remove(id);
+                    } else {
+                        self.pending_writes.insert(id.to_owned());
+                    }
+                } else {
+                    self.unsafe_tool = true;
+                }
+            }
+            _ => self.unsafe_tool = true,
+        }
+    }
+
     fn add(&mut self, item: &Value) {
+        self.observe(item, true);
         if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
             return;
         }
@@ -224,10 +338,75 @@ fn completed_turn(turn: &Value, mut answers: Answers) -> Result<CompletedTurn> {
     }
     Ok(CompletedTurn {
         status: status.to_owned(),
+        writer_quiet: answers.observed && !answers.unsafe_tool && answers.pending_writes.is_empty(),
         output: answers.final_answer.or(answers.unphased),
         error: turn
             .pointer("/error/message")
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+fn approval_policy(writer: bool, interactive: bool) -> &'static str {
+    if writer && interactive {
+        "on-request"
+    } else {
+        "never"
+    }
+}
+
+fn confirms_policy(result: &Value, cwd: &Path, writer: bool, interactive: bool) -> bool {
+    let sandbox = &result["sandbox"];
+    result["approvalPolicy"] == approval_policy(writer, interactive)
+        && sandbox["networkAccess"] == false
+        && if writer {
+            result["cwd"].as_str().map(Path::new) == Some(cwd)
+                && sandbox["type"] == "workspaceWrite"
+                && sandbox["excludeSlashTmp"] == true
+                && sandbox["excludeTmpdirEnvVar"] == true
+                && sandbox["writableRoots"].as_array().is_some_and(|roots| {
+                    roots
+                        .iter()
+                        .all(|root| root.as_str().map(Path::new) == Some(cwd))
+                })
+        } else {
+            sandbox["type"] == "readOnly"
+        }
+}
+
+pub(crate) fn writer_terminal_from_history(turn: &Value) -> Result<CompletedTurn> {
+    let mut terminal = completed_turn(turn, Answers::default())?;
+    terminal.writer_quiet &= turn["itemsView"] == "full";
+    Ok(terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_needs_complete_evidence_and_no_background_capable_tools() {
+        let patch = json!({"id":"file","type":"fileChange","status":"completed"});
+        let summary = json!({"status":"completed","itemsView":"summary","items":[patch]});
+        assert!(!writer_terminal_from_history(&summary).unwrap().writer_quiet);
+        let mut terminal = summary;
+        terminal["itemsView"] = json!("full");
+        assert!(
+            writer_terminal_from_history(&terminal)
+                .unwrap()
+                .writer_quiet
+        );
+        terminal["items"][0]["status"] = json!("inProgress");
+        assert!(
+            !writer_terminal_from_history(&terminal)
+                .unwrap()
+                .writer_quiet
+        );
+        terminal["items"][0] = json!({"id":"shell","type":"commandExecution","status":"completed"});
+        assert!(
+            !writer_terminal_from_history(&terminal)
+                .unwrap()
+                .writer_quiet
+        );
+    }
 }

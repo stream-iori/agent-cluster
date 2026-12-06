@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::contracts::{FileEdits, Settlement, TaskSpec};
 
-use super::Store;
 use super::artifacts::index_artifact;
+use super::{Store, worker_lock_name};
 
 const TASK_FIELDS: &str = "task_id, status, attention, reason, thread_id, turn_id, native_status,
     submitted_at_ms, started_at_ms, updated_at_ms, finished_at_ms, phase, spec_hash, repo,
@@ -19,6 +19,7 @@ const TASK_FIELDS: &str = "task_id, status, attention, reason, thread_id, turn_i
 #[derive(Debug, Serialize)]
 pub struct TaskStatus {
     pub task_id: String,
+    pub worker_id: String,
     pub status: String,
     pub attention: Vec<String>,
     pub reason: Option<String>,
@@ -47,14 +48,43 @@ pub(crate) struct RecoveryContext {
     pub codex_home: PathBuf,
     pub workspace: PathBuf,
     pub before: FileEdits,
+    #[serde(default)]
+    pub writer: bool,
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 impl Store {
+    fn task_fields(&self) -> Result<String> {
+        let migrated: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'worker_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        let worker = if migrated { "worker_id" } else { "'default'" };
+        let has_cancellation: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'task_cancellations')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_cancellation {
+            let fields = TASK_FIELDS.replacen("status", "CASE WHEN EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 1) THEN 'canceled' ELSE status END", 1);
+            Ok(format!(
+                "{fields}, {worker}, EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 0)"
+            ))
+        } else {
+            Ok(format!("{TASK_FIELDS}, {worker}, 0"))
+        }
+    }
+
     pub fn by_submission(&self, key: &str) -> Result<Option<RecordedTask>> {
         Ok(self
             .db
             .query_row(
-                &format!("SELECT {TASK_FIELDS} FROM tasks WHERE idempotency_key = ?1"),
+                &format!(
+                    "SELECT {} FROM tasks WHERE idempotency_key = ?1",
+                    self.task_fields()?
+                ),
                 [key],
                 recorded_task,
             )
@@ -64,7 +94,10 @@ impl Store {
     pub fn task(&self, task_id: &str) -> Result<RecordedTask> {
         self.db
             .query_row(
-                &format!("SELECT {TASK_FIELDS} FROM tasks WHERE task_id = ?1"),
+                &format!(
+                    "SELECT {} FROM tasks WHERE task_id = ?1",
+                    self.task_fields()?
+                ),
                 [task_id],
                 recorded_task,
             )
@@ -78,7 +111,7 @@ impl Store {
             return Ok(task.view);
         }
 
-        if let Ok(lock) = File::open(self.root.join("runner.lock"))
+        if let Ok(lock) = File::open(self.root.join(worker_lock_name(&task.view.worker_id)?))
             && lock.try_lock_shared().is_ok()
         {
             let mut current = self.task(task_id)?;
@@ -98,12 +131,24 @@ impl Store {
         Ok(task.view)
     }
 
-    pub fn create_task(&self, spec: &TaskSpec, spec_json: &str, spec_hash: &str) -> Result<String> {
+    pub fn create_task(
+        &self,
+        spec: &TaskSpec,
+        spec_json: &str,
+        spec_hash: &str,
+        worker: &str,
+    ) -> Result<String> {
+        let registered: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workers WHERE id = ?1)",
+            [worker],
+            |r| r.get(0),
+        )?;
+        ensure!(registered, "worker {worker} is not configured");
         let active: Option<String> = self
             .db
             .query_row(
-                "SELECT task_id FROM tasks WHERE finished_at_ms IS NULL",
-                [],
+                "SELECT task_id FROM tasks WHERE worker_id = ?1 AND finished_at_ms IS NULL",
+                [worker],
                 |row| row.get(0),
             )
             .optional()?;
@@ -113,8 +158,8 @@ impl Store {
         let id = Uuid::new_v4().to_string();
         self.db.execute(
             "INSERT INTO tasks (task_id, idempotency_key, spec_hash, spec_json, base_commit,
-             status, phase, submitted_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'assigned', 'preparing', ?6, ?6)",
+             status, phase, submitted_at_ms, updated_at_ms, worker_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'assigned', 'preparing', ?6, ?6, ?7)",
             params![
                 id,
                 spec.idempotency_key,
@@ -122,6 +167,7 @@ impl Store {
                 spec_json,
                 spec.base_commit,
                 now_ms(),
+                worker,
             ],
         )?;
         Ok(id)
@@ -144,18 +190,23 @@ impl Store {
         )?)
     }
 
-    pub fn start_dispatch(&mut self, task_id: &str, recovery: &RecoveryContext) -> Result<()> {
+    pub fn start_dispatch(&mut self, task_id: &str, recovery: &RecoveryContext) -> Result<bool> {
         let tx = self.db.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET phase = 'dispatching', updated_at_ms = ?2
+             WHERE task_id = ?1 AND phase = 'thread_ready'
+             AND NOT EXISTS (SELECT 1 FROM task_cancellations WHERE task_id = ?1)",
+            params![task_id, now_ms()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO task_recovery (task_id, context_json) VALUES (?1, ?2)",
             params![task_id, serde_json::to_string(recovery)?],
         )?;
-        ensure_one(tx.execute(
-            "UPDATE tasks SET phase = 'dispatching', updated_at_ms = ?2
-             WHERE task_id = ?1 AND phase = 'thread_ready'",
-            params![task_id, now_ms()],
-        )?)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn recovery_context(&self, task_id: &str) -> Result<Option<RecoveryContext>> {
@@ -194,13 +245,68 @@ impl Store {
         )?)
     }
 
-    pub fn begin_settlement(&self, task_id: &str, result: &Settlement) -> Result<()> {
-        ensure_one(self.db.execute(
+    pub fn begin_settlement(&self, task_id: &str, result: &Settlement) -> Result<bool> {
+        Ok(self.db.execute(
             "UPDATE tasks SET phase = 'settling', native_status = 'completed',
              settlement_json = ?2, updated_at_ms = ?3
-             WHERE task_id = ?1 AND phase = 'running'",
+             WHERE task_id = ?1 AND phase = 'running'
+             AND NOT EXISTS (SELECT 1 FROM task_cancellations WHERE task_id = ?1)",
             params![task_id, serde_json::to_string(result)?, now_ms()],
+        )? == 1)
+    }
+
+    pub fn request_cancel(&mut self, task_id: &str) -> Result<TaskStatus> {
+        self.task(task_id)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO task_cancellations (task_id, requested_at_ms)
+             SELECT task_id, ?2 FROM tasks WHERE task_id = ?1
+             AND finished_at_ms IS NULL AND phase <> 'settling'",
+            params![task_id, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(self.task(task_id)?.view)
+    }
+
+    pub fn cancellation_requested(&self, task_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_cancellations WHERE task_id = ?1 AND confirmed = 0)",
+            [task_id],
+            |row| row.get(0),
         )?)
+    }
+
+    /// Remember the attempt before sending the interrupt across the socket.
+    pub fn claim_interrupt(&self, task_id: &str) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE task_cancellations SET interrupt_started = 1
+             WHERE task_id = ?1 AND confirmed = 0 AND interrupt_started = 0",
+            [task_id],
+        )? == 1)
+    }
+
+    pub fn finish_cancellation(
+        &mut self,
+        task_id: &str,
+        native_status: Option<&str>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_one(tx.execute(
+            "UPDATE task_cancellations SET confirmed = 1 WHERE task_id = ?1 AND confirmed = 0",
+            [task_id],
+        )?)?;
+        ensure_one(tx.execute(
+            "UPDATE tasks SET phase = 'finished', status = 'failed', native_status = ?2,
+             attention = NULL, reason = 'Canceled by caller', updated_at_ms = ?3, finished_at_ms = ?3
+             WHERE task_id = ?1 AND finished_at_ms IS NULL AND phase <> 'settling'",
+            params![task_id, native_status, now_ms()],
+        )?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn hold(&self, task_id: &str, attention: &str, reason: &str) -> Result<()> {
@@ -211,14 +317,36 @@ impl Store {
         )?)
     }
 
-    pub fn fail(&self, task_id: &str, reason: &str, native_status: Option<&str>) -> Result<()> {
-        ensure_one(self.db.execute(
+    pub fn retry_interrupt(&self, task_id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE task_cancellations SET interrupt_started=0 WHERE task_id=?1 AND confirmed=0",
+            [task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail(&mut self, task_id: &str, reason: &str, native_status: Option<&str>) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let canceled = tx.execute(
+            "UPDATE task_cancellations SET confirmed=1 WHERE task_id=?1 AND confirmed=0",
+            [task_id],
+        )? == 1;
+        let reason = if canceled {
+            "Canceled by caller"
+        } else {
+            reason
+        };
+        ensure_one(tx.execute(
             "UPDATE tasks SET phase = 'finished', status = 'failed', reason = ?2,
              native_status = coalesce(?3, native_status), attention = NULL,
              updated_at_ms = ?4, finished_at_ms = ?4, settlement_json = NULL
              WHERE task_id = ?1 AND finished_at_ms IS NULL",
             params![task_id, reason, native_status, now_ms()],
-        )?)
+        )?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn complete(&mut self, task_id: &str, patch: &[u8], edits: &FileEdits) -> Result<()> {
@@ -245,11 +373,16 @@ impl Store {
 fn recorded_task(row: &Row<'_>) -> rusqlite::Result<RecordedTask> {
     let submitted_at_ms: i64 = row.get(7)?;
     let finished_at_ms: Option<i64> = row.get(10)?;
+    let mut attention: Vec<String> = row.get::<_, Option<String>>(2)?.into_iter().collect();
+    if row.get::<_, bool>(17)? && finished_at_ms.is_none() {
+        attention.push("cancel_requested".into());
+    }
     Ok(RecordedTask {
         view: TaskStatus {
             task_id: row.get(0)?,
+            worker_id: row.get(16)?,
             status: row.get(1)?,
-            attention: row.get::<_, Option<String>>(2)?.into_iter().collect(),
+            attention,
             reason: row.get(3)?,
             thread_id: row.get(4)?,
             turn_id: row.get(5)?,
@@ -281,4 +414,68 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_and_settlement_have_one_transactional_winner() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("state")).unwrap();
+        let edits = || FileEdits {
+            help_text: "help".into(),
+            prompt_text: "prompt".into(),
+        };
+        let captured = Settlement {
+            before: edits(),
+            edits: edits(),
+            writer: true,
+        };
+        for cancel_first in [true, false] {
+            let worker = if cancel_first { "default" } else { "second" };
+            store.register_worker(worker).unwrap();
+            let spec = TaskSpec {
+                idempotency_key: worker.into(),
+                writer: true,
+                interactive: false,
+                goal: "test".into(),
+                repo: "/tmp".into(),
+                base_commit: "1".repeat(40),
+                input_changeset: None,
+                evaluation: None,
+            };
+            let task = store.create_task(&spec, "{}", worker, worker).unwrap();
+            store
+                .db
+                .execute("UPDATE tasks SET phase='running' WHERE task_id=?1", [&task])
+                .unwrap();
+            if cancel_first {
+                store.request_cancel(&task).unwrap();
+                assert!(!store.begin_settlement(&task, &captured).unwrap());
+                store.finish_cancellation(&task, Some("completed")).unwrap();
+                assert_eq!(store.task(&task).unwrap().view.status, "canceled");
+            } else {
+                assert!(store.begin_settlement(&task, &captured).unwrap());
+                store.request_cancel(&task).unwrap();
+                assert!(!store.cancellation_requested(&task).unwrap());
+
+                let request =
+                    serde_json::json!({"id":42,"method":"item/tool/requestUserInput","params":{}});
+                store
+                    .record_request(&task, "old-connection", &request, false)
+                    .unwrap();
+                store.stale_requests(&task).unwrap();
+                let stale = store.list_requests(&task, false).unwrap();
+                assert_eq!(stale[0]["state"], "stale");
+                store
+                    .record_request(&task, "new-connection", &request, false)
+                    .unwrap();
+                let requests = store.list_requests(&task, false).unwrap();
+                assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+                assert_eq!(requests[1]["state"], "pending");
+            }
+        }
+    }
 }
