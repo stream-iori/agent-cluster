@@ -17,10 +17,10 @@ codex app-server --listen "unix://$cluster_demo_dir/app.sock"
 在第二个终端进入仓库。将 `cluster_demo_dir` 的值填为第一个终端打印的路径。
 
 ```sh
-cargo build --locked --target-dir target --bins --examples
+cargo install --path . --locked
 cluster_demo_dir=/tmp/agent-cluster.XXXXXX
-target/debug/examples/cli_rsi \
-  --runtime target/debug/agent-cluster \
+cargo run --locked --example cli_rsi -- \
+  --runtime "$(command -v agent-cluster)" \
   --socket "$cluster_demo_dir/app.sock" \
   --state "$cluster_demo_dir/state" \
   --run-id demo-1
@@ -33,9 +33,9 @@ target/debug/examples/cli_rsi \
 ```sh
 task_id=TASK_ID
 report_id=ARTIFACT_ID
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task status "$task_id"
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task artifacts "$task_id"
-target/debug/agent-cluster --state "$cluster_demo_dir/state" artifact read "$report_id"
+agent-cluster --state "$cluster_demo_dir/state" task status "$task_id"
+agent-cluster --state "$cluster_demo_dir/state" task artifacts "$task_id"
+agent-cluster --state "$cluster_demo_dir/state" artifact read "$report_id"
 ```
 
 `task run --socket PATH --spec FILE` 接收包含 `idempotency_key`、`goal`、绝对 `repo` 路径和完整 `base_commit` 的 JSON。后续任务可提供 `input_changeset` 及同一来源任务的 `evaluation`。`task run` 返回任务状态，调用方以 JSON 中的 `status` 和 `attention` 判断结果。`artifact register --task ID --kind evaluation --file FILE` 登记外部评测报告。
@@ -47,7 +47,7 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" artifact read "$rep
 如果前台 Rust 进程退出，App Server 仍在运行时可用原 Task ID 恢复。
 
 ```sh
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task recover "$task_id" \
+agent-cluster --state "$cluster_demo_dir/state" task recover "$task_id" \
   --socket "$cluster_demo_dir/app.sock"
 ```
 
@@ -99,17 +99,17 @@ writer = true
 ```
 
 ```sh
-target/debug/agent-cluster --state "$cluster_demo_dir/state" runtime serve --config runtime.toml
+agent-cluster --state "$cluster_demo_dir/state" runtime serve --config runtime.toml
 ```
 
 在调用方终端，`task submit` 在受理事务提交后立即返回 JSON。退出调用终端后，Runtime 负责排队、派发和结算。App Server 离线时已接受的任务留在队列。相同项目内，重复提交原请求返回同一个 Task ID。每个 Worker 同时执行一个任务，项目内入口和 Writer 权限以驻留 Runtime 的配置为准。
 
 ```sh
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task submit \
+agent-cluster --state "$cluster_demo_dir/state" task submit \
   --config runtime.toml --project demo --worker writer --spec task.json
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task list \
+agent-cluster --state "$cluster_demo_dir/state" task list \
   --project demo --query format --status completed --limit 10
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task execution TASK_ID
+agent-cluster --state "$cluster_demo_dir/state" task execution TASK_ID
 ```
 
 以 `next_cursor` 原值调用 `--cursor` 读取下一页，沿用其余筛选条件。时间筛选用 UTC 毫秒 `--submitted-from-ms` 和 `--submitted-before-ms`，分别包含下界和排除上界。任务、产物、问题和审批查询直接读本地 SQLite，App Server 退出后仍能读已登记数据。时间戳来自 Runtime 提交和观察，任务历时覆盖排队到结算。
@@ -117,7 +117,7 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" task execution TASK
 ### 用公开 CLI 接续参考扩展
 
 ```sh
-target/debug/examples/cli_rsi --runtime target/debug/agent-cluster \
+cargo run --locked --example cli_rsi -- --runtime "$(command -v agent-cluster)" \
   --state "$cluster_demo_dir/state" --config runtime.toml \
   --project demo --repo /path/to/repo --worker writer --run-id rsi-1 --stop-after-a
 ```
@@ -131,7 +131,7 @@ target/debug/examples/cli_rsi --runtime target/debug/agent-cluster \
 `task status TASK_ID` 返回当前 `turn_id`。把补话写入 UTF-8 文件，再用原轮次 ID 和本次补话的幂等键提交。
 
 ```sh
-target/debug/agent-cluster --state "$cluster_demo_dir/state" task steer TASK_ID \
+agent-cluster --state "$cluster_demo_dir/state" task steer TASK_ID \
   --expected-turn-id TURN_ID --input-file note.txt --idempotency-key note-1
 ```
 
@@ -186,7 +186,7 @@ agent-cluster --state "$cluster_demo_dir/state" worker pause writer --project de
 agent-cluster --state "$cluster_demo_dir/state" worker resume writer --project demo --reason '范围已确认'
 ```
 
-接入者可用 `cargo install --path . --locked` 安装 CLI，然后运行预检。命令返回 JSON，检查失败时也会保留对应检查项和原因。
+接入时运行预检。命令返回 JSON，检查失败时也会保留对应检查项和原因。
 
 ```sh
 agent-cluster --state "$cluster_demo_dir/state" runtime check --config runtime.toml --project demo
