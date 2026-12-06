@@ -6,7 +6,7 @@
 | --- | --- |
 | 官方 App Server 文档 | 核对传输、握手、线程、轮次、审批和历史读取。 |
 | 本机 CLI `0.174.0` 导出的 schema | 核对所需请求与事件的结构。schema 表示该二进制的协议形状。 |
-| 运行验证 | 跨 Runtime 重启的轮次和工具续跑、离线审批、丢响应归属、停止写入及实际沙箱边界均待集成测试。 |
+| 运行验证 | 驻留 Runtime 双 Worker 续跑、App Server 单独退出、同轮用户输入和 Writer 沙箱已有本地实测。完整发布条件见 [Runtime 验收](06-runtime-architecture.md#acceptance)。 |
 | Runtime 策略 | 串行分配、占用、自动结算、未知请求的处理和回收由本项目定义。 |
 
 ```sh
@@ -15,6 +15,18 @@ codex app-server generate-json-schema --out /tmp/agent-cluster-codex-schema
 ```
 
 支持范围以部署版本和契约测试为准。实验字段或方法可以记录能力状态，首版核心流程使用已核对的公开接口。[官方协议](https://learn.chatgpt.com/docs/app-server#protocol)
+
+本地 Codex CLI `0.174.0` 的复验记录：
+
+| 用例 | 可核对的结果 |
+| --- | --- |
+| Rust Runtime 在工具运行中退出 | Task `d1545582-1744-48f4-87f4-e1fd4faaef02` 在离线期间完成，补收原 Turn `01a24bbe-bf22-7362-b99b-f46752d2c735`。Task `e1304809-7898-44e8-81a1-8fc874237397` 接回仍在途的 Turn `01a24bbe-bf44-7670-b94e-f6870e4d2065`。各登记 3 项产物。 |
+| App Server 在工具运行中单独退出 | Task `1be6c69f-4b61-4a58-b96a-647cf24a7ed5` 保留原 Turn `01a24bc0-1699-7ab2-a190-d3a25dd2f7ab` 和 `recovery_required`，Runtime 持续提供查询。 |
+| 用户输入与审批 | CLI 答案回到原 Plan 轮次。原生审批探针在待审批时断开，重新连接后命令仍未执行。已批准的受控工具在原连接离线后完成，Turn 为 `01a24bcb-fe50-7702-9b5d-97d8a751662d`。离线期间首次提出审批的探针到观测截止仍为 `inProgress`，审批是否到达后端未确认。Runtime 重发和离线期间新增审批通过模拟协议测试。 |
+| 补话与备份对账 | CLI 补话动作 `d93f20aa-dabc-4e82-b627-92978cfc2b31` 收到原 Turn `01a24bca-4ba9-7012-8489-e14c6ad00a67` 的确认。两任务选择路径实际完成，备份副本只读查询下游原生终态。丢回执后按客户端消息 ID 找回轮次的场景通过模拟协议测试。 |
+| Writer | 真实 Writer 成功登记 ChangeSet。受控沙箱探针可写分配目录，写相邻目录被拒绝。 |
+| 容量与回收 | 独立 96 MiB 测试卷上，新任务在低空间时保持排队并能取消。已在途任务 `97f1ed44-a901-4702-be40-9b4ebd9b8e70` 在原轮次结算并登记 3 项产物。受控 worktree 测试在回收后复用了原 ChangeSet。 |
+
 
 ## 2. 连接与消息
 

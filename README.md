@@ -72,13 +72,103 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" task recover "$task
 
 Writer 只结算隔离 worktree 中对 `help.txt` 和 `prompt.md` 的修改。成功后可用 `input_changeset` 复用产物。无法确认工具停止写入时，任务保留占用。审批可拒绝扩大权限的操作，只允许批准能绑定到指定文件的单次修改。
 
+## 驻留 Runtime 与项目接入
+
+在一个终端启动独立 Codex App Server。另一个终端使用同一个私有状态目录启动 Runtime。升级 SQLite 前，先停止使用该状态目录的旧前台执行进程。已有任务归入 `default`，原有 Task ID 和产物 ID 可继续查询。
+
+以下配置把一个 Git 仓库接入为 `demo`。用实际绝对路径替换两处路径。示例约定基线有已跟踪的 `help.txt` 与 `prompt.md`，并已支持 `--format text|json`。可将 [CLI 样例](examples/fixtures/cli-rsi/) 复制到新仓库并提交，作为可重复的接入基线。
+
+```toml
+[runtime]
+max_active_executions = 4
+timeout_seconds = 180
+
+[app_server]
+socket_path = "/private/tmp/agent-cluster.example/app.sock"
+history_namespace = "agent-cluster-local"
+
+[projects.demo]
+repositories = ["/path/to/repo"]
+
+[projects.demo.workers.writer]
+writer = true
+
+[projects.demo.workers.reviewer]
+
+[projects.demo.workers.interactive]
+```
+
+```sh
+target/debug/agent-cluster --state "$cluster_demo_dir/state" runtime serve --config runtime.toml
+```
+
+在调用方终端，`task submit` 在受理事务提交后立即返回 JSON。退出调用终端后，Runtime 负责排队、派发和结算。App Server 离线时已接受的任务留在队列。相同项目内，重复提交原请求返回同一个 Task ID。每个 Worker 同时执行一个任务，项目内入口和 Writer 权限以驻留 Runtime 的配置为准。
+
+```sh
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task submit \
+  --config runtime.toml --project demo --worker writer --spec task.json
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task list \
+  --project demo --query format --status completed --limit 10
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task execution TASK_ID
+```
+
+以 `next_cursor` 原值调用 `--cursor` 读取下一页，沿用其余筛选条件。时间筛选用 UTC 毫秒 `--submitted-from-ms` 和 `--submitted-before-ms`，分别包含下界和排除上界。任务、产物、问题和审批查询直接读本地 SQLite，App Server 退出后仍能读已登记数据。时间戳来自 Runtime 提交和观察，任务历时覆盖排队到结算。
+
+### 用公开 CLI 接续参考扩展
+
+```sh
+target/debug/examples/cli_rsi --runtime target/debug/agent-cluster \
+  --state "$cluster_demo_dir/state" --config runtime.toml \
+  --project demo --repo /path/to/repo --worker writer --run-id rsi-1 --stop-after-a
+```
+
+以相同参数重跑并省略 `--stop-after-a`，即可继续下一步。扩展把基线、提交键、Task ID 和评测决定保存到状态目录下的 `demo-runs/rsi-1`。遇到待答或待对账任务会返回 `pending`，处理后用原运行 ID 接续。
+
+将上一条命令的 `--worker writer --run-id rsi-1 --stop-after-a` 换成 `--run-id parallel-1 --parallel-workers writer,reviewer,interactive`，可提交并查询三项独立工作。样例包含正常修改、故意返回空修改的失败步骤和等待人工选择的步骤。对失败项加 `--retry-failed TASK_ID` 可显式补交，并保留其余任务和产物。
+
+### 补话与两任务选择
+
+`task status TASK_ID` 返回当前 `turn_id`。把补话写入 UTF-8 文件，再用原轮次 ID 和本次补话的幂等键提交。
+
+```sh
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task steer TASK_ID \
+  --expected-turn-id TURN_ID --input-file note.txt --idempotency-key note-1
+```
+
+`task execution TASK_ID` 展开补话回执。`acknowledged` 表示原轮次接受了补话，`delivery_unknown` 表示还需要读历史核对。原轮次结束后，用新 Task 追加工作。审批请求重连后使用重新核实的新请求 ID。
+
+如果选择必须在执行前确定，可用两个 Task 交接。第一个 Task Spec 加入 `"choices": true`，让 Codex 输出问题和选项。任务完成后，用 `task artifacts` 和 `artifact read` 读取 `choices` 产物。第二个 Task Spec 通过以下字段选定同一项目中已登记的选项，再填写实际工作目标。
+
+```json
+{"selected_choice":{"artifact_id":"CHOICES_ARTIFACT_ID","option_id":"json"}}
+```
+
+### 备份、磁盘余量与显式回收
+
+| 操作 | 命令 |
+| --- | --- |
+| 备份 SQLite 和已登记 Artifact | `runtime backup --out NEW_BACKUP_DIR` |
+| 导入备份 | 对新的 `--state` 路径执行 `runtime restore --from BACKUP_DIR` |
+| 从恢复副本查证原生轮次 | `runtime reconcile TASK_ID --config runtime.toml` |
+| 查看执行占用和磁盘余量 | `runtime status --config runtime.toml` |
+| 查看任务工作目录和回收记录 | `workspace inspect --task TASK_ID` |
+| 回收可从 ChangeSet 重建的工作目录 | `workspace remove --task TASK_ID --confirm` |
+
+任务停在创建会话或派发前时，可用 `task abandon-preparation TASK_ID` 显式退出。Runtime 核对隔离目录和派发记录后才释放 Worker。恢复副本处于只读隔离，可以查任务和产物，也可查证 App Server 历史。原状态目录、工作目录、App Server 历史和登录凭据由各自的保留策略管理。
+
+`[runtime]` 中的 `min_settlement_free_bytes` 默认为 256 MiB。低于阈值的任务保持排队并显示 `disk_pressure`。取消和结算继续推进。部署时为可能持续增长的在途数据配置卷或系统配额，给结算留出空间。
+
+回收前停止外部编辑，确认任务已经结算。Runtime 将当前目录与已登记 ChangeSet 核对，只有匹配才会移除受管 worktree。任务、原轮次和已登记产物仍可查询，ChangeSet 可继续作为下游输入。
+
 ## Rust 代码结构
 
 ```text
 src/
 ├── main.rs           程序入口
 ├── cli.rs            CLI 参数、命令分发和输出
+├── config.rs         项目配置与派发授权
 ├── runtime.rs        串联任务受理、派发和结算
+├── runtime/         驻留调度和原轮次恢复
 ├── contracts.rs      任务输入和可应用的文件修改
 ├── codex/
 │   ├── mod.rs        thread/turn 操作和轮次事件关联
@@ -86,6 +176,8 @@ src/
 ├── store/
 │   ├── mod.rs        SQLite 连接和执行锁
 │   ├── schema.sql    持久化表与约束
+│   ├── queue.rs      提交防重与领取
+│   ├── queries.rs    项目查询和游标分页
 │   ├── tasks.rs      任务记录和状态转换
 │   └── artifacts.rs  产物写入、索引和内容校验
 └── workspace.rs      Git worktree 和受限文件修改
@@ -93,6 +185,7 @@ src/
 examples/cli_rsi/
 ├── main.rs           两轮流程和接续记录
 ├── evaluation.rs     读取产物、评测和登记报告
+├── parallel.rs       并行分工与失败项重试
 └── fixture.rs        示例仓库和可信 CLI
 ```
 
