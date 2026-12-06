@@ -31,3 +31,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
     size_bytes INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS artifacts_by_task ON artifacts (task_id);
+
+CREATE TABLE IF NOT EXISTS task_recovery (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+    context_json TEXT NOT NULL
+);

@@ -10,6 +10,7 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 pub(super) struct RpcConnection {
     socket: WebSocketStream<UnixStream>,
     next_id: u64,
+    recovery_thread: Option<String>,
 }
 
 impl RpcConnection {
@@ -20,7 +21,15 @@ impl RpcConnection {
         let (socket, _) = client_async("ws://localhost/", stream)
             .await
             .context("App Server WebSocket handshake")?;
-        Ok(Self { socket, next_id: 1 })
+        Ok(Self {
+            socket,
+            next_id: 1,
+            recovery_thread: None,
+        })
+    }
+
+    pub(super) fn observe_only(&mut self, thread_id: &str) {
+        self.recovery_thread = Some(thread_id.to_owned());
     }
 
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -81,6 +90,16 @@ impl RpcConnection {
                     let message: Value =
                         serde_json::from_str(&text).context("invalid App Server JSON")?;
                     if let (Some(_), Some(id)) = (message.get("method"), message.get("id")) {
+                        if let Some(thread_id) = &self.recovery_thread {
+                            if message
+                                .pointer("/params/threadId")
+                                .and_then(Value::as_str)
+                                .is_none_or(|owner| owner == thread_id)
+                            {
+                                anyhow::bail!(PendingRequest);
+                            }
+                            continue;
+                        }
                         self.send(json!({
                             "id": id,
                             "error": {"code": -32601, "message": "Interactive requests are unavailable in this demo"}
@@ -97,3 +116,14 @@ impl RpcConnection {
         }
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct PendingRequest;
+
+impl std::fmt::Display for PendingRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("App Server requested a human decision during recovery")
+    }
+}
+
+impl std::error::Error for PendingRequest {}

@@ -1,3 +1,7 @@
+mod recovery;
+
+pub(crate) use self::recovery::recover;
+
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -7,9 +11,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::codex::Codex;
+use crate::codex::{Codex, CompletedTurn};
 use crate::contracts::{FileEdits, Settlement, TaskSpec, sha256};
-use crate::store::{RecordedTask, Store, TaskStatus};
+use crate::store::{RecordedTask, RecoveryContext, Store, TaskStatus};
 use crate::workspace::{Workspace, repository_root};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,6 +22,7 @@ pub async fn run(
     store: &mut Store,
     spec: &TaskSpec,
     socket: &Path,
+    namespace: &str,
     turn_timeout: Duration,
 ) -> Result<TaskStatus> {
     let spec_json = serde_json::to_string(spec)?;
@@ -43,22 +48,19 @@ pub async fn run(
         verify_spec(&task, &spec_hash)?;
         let task_id = &task.view.task_id;
         if task.phase == "settling" {
-            let settlement = serde_json::from_str(
-                task.settlement_json
-                    .as_deref()
-                    .context("missing saved edits")?,
-            )?;
-            let repo = task.repo.context("missing task repository")?;
-            let workspace = Workspace::existing(store.root(), task_id, repo, &task.base_commit);
-            finish(store, task_id, &workspace, &settlement)?;
+            resume_settlement(store, &task)?;
         }
         drop(runner_lock);
         return store.status(task_id);
     }
 
+    ensure!(
+        !namespace.trim().is_empty(),
+        "history namespace must not be empty"
+    );
     let socket = private_socket(socket)?;
     let task_id = store.create_task(spec, &spec_json, &spec_hash)?;
-    execute(store, &task_id, spec, &socket, turn_timeout).await?;
+    execute(store, &task_id, spec, &socket, namespace, turn_timeout).await?;
     Ok(store.task(&task_id)?.view)
 }
 
@@ -67,6 +69,7 @@ async fn execute(
     task_id: &str,
     spec: &TaskSpec,
     socket: &Path,
+    namespace: &str,
     turn_timeout: Duration,
 ) -> Result<()> {
     let (workspace, before, prompt) = match prepare(store, task_id, spec) {
@@ -79,6 +82,15 @@ async fn execute(
             return store.fail(task_id, &format!("Connection failed: {error:#}"), None);
         }
         Err(_) => return store.fail(task_id, "App Server handshake timed out", None),
+    };
+    let Some(codex_home) = codex.codex_home.clone() else {
+        return store.fail(task_id, "App Server did not report its history home", None);
+    };
+    let recovery = RecoveryContext {
+        namespace: namespace.to_owned(),
+        codex_home,
+        workspace: workspace.path.clone(),
+        before,
     };
     store.start_thread_creation(task_id, &workspace.repo)?;
     let thread = match timeout(CONTROL_TIMEOUT, codex.create_thread(&workspace.path)).await {
@@ -104,7 +116,7 @@ async fn execute(
     if let Err(error) = store.bind_thread(task_id, &thread.id) {
         return store.hold(task_id, "thread_identity_conflict", &format!("{error:#}"));
     }
-    store.start_dispatch(task_id)?;
+    store.start_dispatch(task_id, &recovery)?;
 
     let deadline = Instant::now() + turn_timeout;
     let started = match timeout_at(
@@ -135,6 +147,16 @@ async fn execute(
             );
         }
     };
+    settle_terminal(store, task_id, &workspace, recovery.before, completed)
+}
+
+fn settle_terminal(
+    store: &mut Store,
+    task_id: &str,
+    workspace: &Workspace,
+    before: FileEdits,
+    completed: CompletedTurn,
+) -> Result<()> {
     if completed.status != "completed" {
         let reason = completed
             .error
@@ -165,7 +187,7 @@ async fn execute(
     }
     let settlement = Settlement { before, edits };
     store.begin_settlement(task_id, &settlement)?;
-    finish(store, task_id, &workspace, &settlement)
+    finish(store, task_id, workspace, &settlement)
 }
 
 fn prepare(
@@ -231,6 +253,18 @@ fn output_edits(output: Option<&str>, before: &FileEdits) -> Result<FileEdits> {
     edits.validate()?;
     ensure!(edits != *before, "no changes to help.txt or prompt.md");
     Ok(edits)
+}
+
+fn resume_settlement(store: &mut Store, task: &RecordedTask) -> Result<()> {
+    let settlement = serde_json::from_str(
+        task.settlement_json
+            .as_deref()
+            .context("missing saved edits")?,
+    )?;
+    let repo = task.repo.clone().context("missing task repository")?;
+    let task_id = &task.view.task_id;
+    let workspace = Workspace::existing(store.root(), task_id, repo, &task.base_commit);
+    finish(store, task_id, &workspace, &settlement)
 }
 
 fn finish(

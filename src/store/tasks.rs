@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::contracts::{FileEdits, Settlement, TaskSpec};
@@ -39,6 +39,14 @@ pub struct RecordedTask {
     pub repo: Option<PathBuf>,
     pub base_commit: String,
     pub settlement_json: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RecoveryContext {
+    pub namespace: String,
+    pub codex_home: PathBuf,
+    pub workspace: PathBuf,
+    pub before: FileEdits,
 }
 
 impl Store {
@@ -136,11 +144,44 @@ impl Store {
         )?)
     }
 
-    pub fn start_dispatch(&self, task_id: &str) -> Result<()> {
-        ensure_one(self.db.execute(
+    pub fn start_dispatch(&mut self, task_id: &str, recovery: &RecoveryContext) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO task_recovery (task_id, context_json) VALUES (?1, ?2)",
+            params![task_id, serde_json::to_string(recovery)?],
+        )?;
+        ensure_one(tx.execute(
             "UPDATE tasks SET phase = 'dispatching', updated_at_ms = ?2
              WHERE task_id = ?1 AND phase = 'thread_ready'",
             params![task_id, now_ms()],
+        )?)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn recovery_context(&self, task_id: &str) -> Result<Option<RecoveryContext>> {
+        let saved: Option<String> = self
+            .db
+            .query_row(
+                "SELECT context_json FROM task_recovery WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved.map(|json| serde_json::from_str(&json)).transpose()?)
+    }
+
+    pub fn mark_recovery_observation(
+        &self,
+        task_id: &str,
+        native_status: &str,
+        attention: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        ensure_one(self.db.execute(
+            "UPDATE tasks SET native_status = ?2, attention = ?3, reason = ?4, updated_at_ms = ?5
+             WHERE task_id = ?1 AND phase = 'running'
+             AND (native_status IS NULL OR native_status = 'inProgress' OR native_status = ?2)",
+            params![task_id, native_status, attention, reason, now_ms()],
         )?)
     }
 

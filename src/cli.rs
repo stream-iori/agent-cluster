@@ -44,6 +44,18 @@ enum TaskCommand {
         socket: PathBuf,
         #[arg(long)]
         spec: PathBuf,
+        #[arg(long, default_value = "agent-cluster-local")]
+        history_namespace: String,
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+    },
+    /// Reattach to a known turn or finish settling its recorded result.
+    Recover {
+        task_id: String,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long, default_value = "agent-cluster-local")]
+        history_namespace: String,
         #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
     },
@@ -80,6 +92,7 @@ pub(crate) async fn run() -> Result<()> {
             TaskCommand::Run {
                 socket,
                 spec,
+                history_namespace,
                 timeout_seconds,
             } => {
                 let spec: TaskSpec = serde_json::from_slice(&read_input(&spec, 64 * 1024)?)
@@ -90,6 +103,24 @@ pub(crate) async fn run() -> Result<()> {
                     &mut store,
                     &spec,
                     &socket,
+                    &history_namespace,
+                    Duration::from_secs(timeout_seconds),
+                )
+                .await?;
+                print_json(&status)
+            }
+            TaskCommand::Recover {
+                task_id,
+                socket,
+                history_namespace,
+                timeout_seconds,
+            } => {
+                let mut store = Store::open_existing(&cli.state)?;
+                let status = runtime::recover(
+                    &mut store,
+                    &task_id,
+                    &socket,
+                    &history_namespace,
                     Duration::from_secs(timeout_seconds),
                 )
                 .await?;

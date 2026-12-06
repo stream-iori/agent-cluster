@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 
-pub(crate) use self::tasks::{RecordedTask, TaskStatus};
+pub(crate) use self::tasks::{RecordedTask, RecoveryContext, TaskStatus};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -25,8 +25,19 @@ impl Store {
             .mode(0o700)
             .create(path)
             .with_context(|| format!("create state directory {}", path.display()))?;
+        Self::open_writable(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+    }
+
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_writable(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    }
+
+    fn open_writable(path: &Path, flags: OpenFlags) -> Result<Self> {
         let root = private_directory(path)?;
-        let db = Connection::open(root.join("runtime.db"))?;
+        let db = Connection::open_with_flags(root.join("runtime.db"), flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         db.execute_batch(SCHEMA)?;

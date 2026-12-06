@@ -42,6 +42,17 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" artifact read "$rep
 
 同一状态目录只执行一个任务。重复提交相同请求会返回原任务。交付或执行结果未知时保留原任务占用，状态查询仍可用。出现 `settlement_pending` 时，重试同一请求可以继续保存已核实结果。示例仓库、worktree、SQLite 和产物都保留在指定状态目录。
 
+### 恢复同一轮次
+
+如果前台 Rust 进程退出，App Server 仍在运行时可用原 Task ID 恢复。
+
+```sh
+target/debug/agent-cluster --state "$cluster_demo_dir/state" task recover "$task_id" \
+  --socket "$cluster_demo_dir/app.sock"
+```
+
+恢复会接回已确认的活跃轮次，或补收离线期间的结果。重复恢复可返回已结算的原任务和产物。若提交时指定了 `--history-namespace`，恢复时传同一个值，默认是 `agent-cluster-local`。缺少原生轮次 ID、恢复快照或结果证据时，查看状态中的待确认原因。
+
 ## Rust 代码结构
 
 ```text

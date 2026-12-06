@@ -288,7 +288,11 @@ async fn assert_worktree_unchanged(fixture: &Fixture, status: &Value) {
 
 async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize, reply: Reply) {
     let initialize = receive(&mut socket, "initialize").await;
-    send(&mut socket, json!({"id": initialize["id"], "result": {}})).await;
+    send(
+        &mut socket,
+        json!({"id": initialize["id"], "result": {"codexHome": "/test-codex-home"}}),
+    )
+    .await;
     receive(&mut socket, "initialized").await;
     let thread = receive(&mut socket, "thread/start").await;
     assert_eq!(thread["params"]["approvalPolicy"], "never");
@@ -415,4 +419,263 @@ fn artifact_id<'a>(artifacts: &'a Value, kind: &str) -> &'a str {
 
 fn text<'a>(value: &'a Value, name: &str) -> &'a str {
     value[name].as_str().unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryReply {
+    Completed,
+    ResumeRace,
+    Legacy,
+    PagedOutput,
+    MissingOutput,
+    WrongTurn,
+    HistoryError,
+    PendingHuman,
+}
+
+#[tokio::test]
+async fn recovers_terminal_history_or_events_without_sending_a_new_turn() {
+    for reply in [
+        RecoveryReply::Completed,
+        RecoveryReply::ResumeRace,
+        RecoveryReply::Legacy,
+        RecoveryReply::PagedOutput,
+    ] {
+        let fixture = Fixture::new();
+        let server = serve_recovery(&fixture, reply);
+        let original = json_output(fixture.run(&fixture.spec("recover")).await);
+        assert_eq!(original["status"], "running");
+        let id = text(&original, "task_id");
+        let recovered = recover_task(&fixture, id).await;
+        server.await.unwrap();
+        assert_eq!(recovered["status"], "completed", "{recovered}");
+        assert_eq!(recovered["turn_id"], original["turn_id"]);
+        assert_eq!(recovered["thread_id"], original["thread_id"]);
+        assert_eq!(recovered, recover_task(&fixture, id).await);
+        let artifacts = json_output(fixture.cli(&["task", "artifacts", id]).await);
+        assert_eq!(artifacts.as_array().unwrap().len(), 3);
+        assert_eq!(
+            fs::read_to_string(fixture.worktree(id).join("help.txt")).unwrap(),
+            FIRST_HELP
+        );
+    }
+}
+
+#[tokio::test]
+async fn retains_occupancy_when_recovery_lacks_evidence_or_needs_a_decision() {
+    for (reply, attention) in [
+        (RecoveryReply::MissingOutput, "settlement_pending"),
+        (RecoveryReply::WrongTurn, "recovery_required"),
+        (RecoveryReply::HistoryError, "recovery_required"),
+        (RecoveryReply::PendingHuman, "waiting_user_decision"),
+    ] {
+        let fixture = Fixture::new();
+        let server = serve_recovery(&fixture, reply);
+        let original = json_output(fixture.run(&fixture.spec("recover")).await);
+        let id = text(&original, "task_id");
+        let recovered = recover_task(&fixture, id).await;
+        server.await.unwrap();
+        assert_eq!(recovered["status"], "running");
+        assert_eq!(recovered["attention"], json!([attention]));
+        assert_worktree_unchanged(&fixture, &recovered).await;
+        assert!(!fixture.run(&fixture.spec("other")).await.status.success());
+    }
+}
+
+#[tokio::test]
+async fn legacy_records_remain_readable_without_reconstructing_a_recovery_context() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::ForeignCompletion]);
+    let original = json_output(fixture.run(&fixture.spec("legacy")).await);
+    server.await.unwrap();
+    let db = rusqlite::Connection::open(fixture.state.join("runtime.db")).unwrap();
+    db.execute("DROP TABLE task_recovery", []).unwrap();
+    let id = text(&original, "task_id");
+    assert_eq!(
+        json_output(fixture.cli(&["task", "status", id]).await),
+        original
+    );
+    assert_eq!(
+        json_output(fixture.cli(&["task", "artifacts", id]).await),
+        json!([])
+    );
+    assert_eq!(
+        recover_task(&fixture, id).await["attention"],
+        json!(["recovery_required"])
+    );
+}
+
+async fn recover_task(fixture: &Fixture, id: &str) -> Value {
+    json_output(
+        fixture
+            .cli(&[
+                "task",
+                "recover",
+                id,
+                "--timeout-seconds",
+                "4",
+                "--socket",
+                fixture.socket.to_str().unwrap(),
+            ])
+            .await,
+    )
+}
+
+fn serve_recovery(fixture: &Fixture, reply: RecoveryReply) -> JoinHandle<()> {
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let worktrees = fixture.state.join("worktrees");
+    tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (first, _) = listener.accept().await.unwrap();
+            serve_connection(
+                accept_async(first).await.unwrap(),
+                0,
+                Reply::ForeignCompletion,
+            )
+            .await;
+            let workspace = fs::read_dir(worktrees)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let (second, _) = listener.accept().await.unwrap();
+            serve_recovery_connection(accept_async(second).await.unwrap(), &workspace, reply).await;
+        })
+        .await
+        .unwrap();
+    })
+}
+
+async fn serve_recovery_connection(
+    mut socket: WebSocketStream<UnixStream>,
+    workspace: &Path,
+    reply: RecoveryReply,
+) {
+    let initialize = receive(&mut socket, "initialize").await;
+    send(
+        &mut socket,
+        json!({"id": initialize["id"], "result": {"codexHome": "/test-codex-home"}}),
+    )
+    .await;
+    receive(&mut socket, "initialized").await;
+    let read_thread = receive(&mut socket, "thread/read").await;
+    assert_eq!(read_thread["params"]["threadId"], "thread-0");
+    let active = matches!(
+        reply,
+        RecoveryReply::ResumeRace | RecoveryReply::PendingHuman
+    );
+    let mut thread = json!({"id": "thread-0", "cwd": workspace, "ephemeral": false,
+        "status": {"type": if active { "active" } else { "idle" }}});
+    send(
+        &mut socket,
+        json!({"id": read_thread["id"], "result": {"thread": thread}}),
+    )
+    .await;
+    let list = receive(&mut socket, "thread/turns/list").await;
+    let answer = json!({"id": "answer", "type": "agentMessage", "phase": "final_answer",
+        "text": json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT}).to_string()});
+    let running_turn = json!({"id": "turn-0", "status": "inProgress", "items": []});
+    let completed_turn = json!({"id": "turn-0", "status": "completed", "items": [answer]});
+    match reply {
+        RecoveryReply::ResumeRace | RecoveryReply::PendingHuman => {
+            send(
+                &mut socket,
+                json!({"id": list["id"], "result": {"data": [running_turn]}}),
+            )
+            .await;
+            let resume = receive(&mut socket, "thread/resume").await;
+            assert_eq!(resume["params"]["threadId"], "thread-0");
+            if matches!(reply, RecoveryReply::PendingHuman) {
+                send(
+                    &mut socket,
+                    json!({"id": "pending", "method": "item/tool/requestUserInput",
+                    "params": {"threadId":"thread-0", "turnId":"turn-0"}}),
+                )
+                .await;
+                assert!(
+                    socket
+                        .next()
+                        .await
+                        .is_none_or(|message| !message.is_ok_and(|frame| frame.is_text()))
+                );
+                return;
+            }
+            let item = json!({"method":"item/completed", "params":{"threadId":"thread-0", "turnId":"turn-0", "item":answer}});
+            send(&mut socket, item.clone()).await;
+            send(&mut socket, item).await;
+            send(&mut socket, terminal("thread-0", "turn-0")).await;
+            send(&mut socket, json!({"id": resume["id"], "result": {
+                "thread": thread, "approvalPolicy": "never", "sandbox": {"type":"readOnly", "networkAccess":false}
+            }})).await;
+            let recheck = receive(&mut socket, "thread/turns/list").await;
+            send(
+                &mut socket,
+                json!({"id": recheck["id"], "result": {"data": [running_turn]}}),
+            )
+            .await;
+        }
+        RecoveryReply::Completed => {
+            send(&mut socket, json!({"id": list["id"], "result": {"data": [{"id":"foreign","status":"completed"}], "nextCursor":"older"}})).await;
+            let next = receive(&mut socket, "thread/turns/list").await;
+            assert_eq!(next["params"]["cursor"], "older");
+            send(
+                &mut socket,
+                json!({"id": next["id"], "result": {"data": [completed_turn]}}),
+            )
+            .await;
+        }
+        RecoveryReply::Legacy => {
+            send(&mut socket, json!({"id": list["id"], "error": {"code": -32603, "message":"list_turns is not supported yet"}})).await;
+            let legacy = receive(&mut socket, "thread/read").await;
+            assert_eq!(legacy["params"]["includeTurns"], true);
+            thread["turns"] = json!([completed_turn]);
+            send(
+                &mut socket,
+                json!({"id": legacy["id"], "result": {"thread": thread}}),
+            )
+            .await;
+        }
+        RecoveryReply::MissingOutput | RecoveryReply::PagedOutput => {
+            send(
+                &mut socket,
+                json!({"id": list["id"], "result": {
+                    "data":[{"id":"turn-0","status":"completed","items":[]}]
+                }}),
+            )
+            .await;
+            let items = receive(&mut socket, "thread/items/list").await;
+            assert_eq!(items["params"]["turnId"], "turn-0");
+            if matches!(reply, RecoveryReply::PagedOutput) {
+                send(
+                    &mut socket,
+                    json!({"id": items["id"], "result":{
+                        "data":[{"turnId":"foreign","item":answer}], "nextCursor":"more-items"
+                    }}),
+                )
+                .await;
+                let next = receive(&mut socket, "thread/items/list").await;
+                assert_eq!(next["params"]["cursor"], "more-items");
+                send(
+                    &mut socket,
+                    json!({"id": next["id"], "result":{
+                        "data":[{"turnId":"turn-0","item":answer}]
+                    }}),
+                )
+                .await;
+                return;
+            }
+            send(
+                &mut socket,
+                json!({"id": items["id"], "result":{"data":[{"turnId":"foreign", "item":answer}]}}),
+            )
+            .await;
+        }
+        RecoveryReply::WrongTurn => {
+            send(&mut socket, json!({"id": list["id"], "result":{"data":[{"id":"foreign","status":"completed","items":[answer]}]}})).await;
+        }
+        RecoveryReply::HistoryError => {
+            send(&mut socket, json!({"id": list["id"], "error":{"code": -32603, "message":"history unavailable"}})).await;
+        }
+    }
 }

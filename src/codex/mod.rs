@@ -1,7 +1,10 @@
+mod recovery;
 mod rpc;
 
+pub(crate) use self::rpc::PendingRequest;
+
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,6 +13,7 @@ use self::rpc::RpcConnection;
 
 pub struct Codex {
     rpc: RpcConnection,
+    pub codex_home: Option<PathBuf>,
 }
 
 pub struct Thread {
@@ -40,12 +44,20 @@ impl Codex {
                 }),
             )
             .await?;
-        rpc.response(request, |_| false)
+        let (identity, _) = rpc
+            .response(request, |_| false)
             .await
             .context("initialize App Server")?;
         rpc.send(json!({"method": "initialized", "params": {}}))
             .await?;
-        Ok(Self { rpc })
+        Ok(Self {
+            rpc,
+            codex_home: identity
+                .get("codexHome")
+                .and_then(Value::as_str)
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from),
+        })
     }
 
     pub async fn create_thread(&mut self, cwd: &Path) -> Result<Thread> {
@@ -150,27 +162,7 @@ impl Codex {
                         == Some(&started.id) =>
                 {
                     let turn = &message["params"]["turn"];
-                    let status = turn
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .context("missing turn status")?;
-                    ensure!(
-                        matches!(status, "completed" | "failed" | "interrupted"),
-                        "unrecognized terminal turn status: {status}"
-                    );
-                    if let Some(items) = turn.get("items").and_then(Value::as_array) {
-                        for item in items {
-                            answers.add(item);
-                        }
-                    }
-                    return Ok(CompletedTurn {
-                        status: status.to_owned(),
-                        output: answers.final_answer.or(answers.unphased),
-                        error: turn
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    });
+                    return completed_turn(turn, answers);
                 }
                 _ => {}
             }
@@ -214,4 +206,28 @@ impl Answers {
             *answer = Some(text.to_owned());
         }
     }
+}
+
+fn completed_turn(turn: &Value, mut answers: Answers) -> Result<CompletedTurn> {
+    let status = turn
+        .get("status")
+        .and_then(Value::as_str)
+        .context("missing turn status")?;
+    ensure!(
+        matches!(status, "completed" | "failed" | "interrupted"),
+        "unrecognized terminal turn status: {status}"
+    );
+    if let Some(items) = turn.get("items").and_then(Value::as_array) {
+        for item in items {
+            answers.add(item);
+        }
+    }
+    Ok(CompletedTurn {
+        status: status.to_owned(),
+        output: answers.final_answer.or(answers.unphased),
+        error: turn
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
 }
