@@ -1,0 +1,265 @@
+# 三种数据形态与 Append 动作模型
+
+## 1. 事实源与派生数据
+
+第一版使用“SQLite 权威当前状态 + append-only 审计记录”，不是完整 Event Sourcing。不承诺仅凭日志就能重建数据库；需要可恢复的数据库备份与对应 Artifact 集合。
+
+```mermaid
+flowchart LR
+    Config[config.toml 期望配置] --> App[Application Transition Service]
+    Commands[人类命令与外部观察] --> App
+    App --> DB[(SQLite 状态与审计)]
+    DB --> Outbox[持久化待执行步骤]
+    Outbox --> Exec[Executor]
+    Exec --> Ext[Codex App Server / Git]
+    Ext --> Obs[Observation]
+    Obs --> App
+    Exec --> Files[(不可变 Artifact)]
+    Files --> App
+    DB --> Views[派生视图与摘要]
+```
+
+| 形态 | 权威范围 | Runtime 的动作 |
+| --- | --- | --- |
+| config.toml | 期望配置、默认策略、安全上限 | 读取、验证、保存 digest，不自动编辑 |
+| SQLite | 当前业务状态、占用、决策、动作与观察 | 短事务更新状态，append 审计事实 |
+| Artifact files | prompt、结果、代码版本、输出等完整证据 | 不可变写入，校验后登记引用 |
+
+SQLite 的当前状态行和 outbox 调度字段可以更新；已记录的 Action intent、Observation、Domain Event 不覆盖，纠错追加新事实。JSON/JSONL 用于导出与审计，不成为第二个可写主状态。
+
+## 2. config.toml 与有效配置
+
+以下仅为目标配置示例，不是当前 Python 的已实现配置接口：
+
+```toml
+[runtime]
+max_active_executions = 8
+max_retained_bytes = 10737418240
+max_thread_starts_per_minute = 4
+reconcile_interval_seconds = 30
+[app_server]
+socket_path = "/path/to/private/app-server.sock"
+history_namespace = "agent-cluster-local"
+
+[[projects]]
+id = "auth-redesign"
+goal = "重构认证系统并保持客户端兼容"
+
+[[projects.repositories]]
+id = "main"
+path = "/path/to/repo"
+
+[[projects.workers]]
+id = "explorer"
+role = "read-only-explorer"
+agent = "codex"
+allowed_tasks = ["explore", "review"]
+workspace_policy = "shared_read"
+
+[[projects.workers]]
+id = "implementer"
+role = "software-implementer"
+agent = "codex"
+allowed_tasks = ["implement", "fix"]
+workspace_policy = "isolated_worktree"
+```
+
+Worker 一次一个 Task 是不变量，不提供可调到大于 1 的选项。Worker 可按需装载任务会话，App Server 由独立服务管理。
+
+### 有效配置的优先规则
+
+1. Project 首次创建时，goal/原则等用配置初始化，记录来源 digest。
+2. 人工通过 Runtime 修改的 goal/决策成为带版本的 runtime override；重载不能覆盖它。
+3. 配置相同字段发生变化时生成 config_drift，展示 configured/effective 值；人明确选择采用配置、保留 override 或清除 override。
+4. 安全限制、能力允许集采用更严格的有效约束，不能用普通 override 绕过硬限制；冲突时阻止新派发，要求人处理。
+5. 已开始的 Attempt 保存 Profile/配置/输入快照。修改角色不悄悄改变当前 prompt；收紧限制时冻结新的不合规动作，但不擅自中断现有进程。
+6. 删除 Worker 配置只变更 desired_enabled，不删除实体、Session、assignment 或资源。
+7. reload 验证失败继续使用最后有效配置，记录失败而不部分应用。
+
+`app_server.socket_path` 指向独立驻留的受管服务。`app_server.history_namespace` 由部署者为同一份 Codex 持久历史分配，进程重启或 socket 路径变化时沿用。切换到另一份历史时使用新标识；原任务有未结算执行时先处理其归属和占用。配额值为配置示例。
+
+## 3. SQLite 表组与事务
+
+### 3.1 表组
+
+```text
+projects, project_context_versions, workers, worker_assignments
+tasks, task_dependencies, attempts, turns, turn_dispatches
+agent_sessions, session_uses, agent_approvals
+repositories, workspaces, workspace_accesses, changesets
+results, result_acceptance_records, artifacts, summary_versions
+human_decisions, human_interventions, execution_holds, cancel_requests
+actions, action_steps, action_observations, domain_events, outbox
+config_revisions, runtime_instances, reconcile_runs
+```
+
+关系记录不必都独立聚合。外键和事务验证 Project/Worker 归属；同一物理路径的冲突键不包含 Project ID。
+
+### 3.2 占用约束
+
+下列是以目标字段为前提的 SQLite 索引示意，不是完整 migration：
+
+```sql
+CREATE UNIQUE INDEX one_assignment_per_worker
+ON worker_assignments(worker_id) WHERE released_at IS NULL;
+
+CREATE UNIQUE INDEX one_assignment_per_task
+ON worker_assignments(task_id) WHERE released_at IS NULL;
+
+CREATE UNIQUE INDEX one_attempt_per_task
+ON attempts(task_id) WHERE released_at IS NULL;
+
+CREATE UNIQUE INDEX one_turn_per_attempt
+ON turns(attempt_id) WHERE released_at IS NULL;
+
+CREATE UNIQUE INDEX one_dispatch_per_turn
+ON turn_dispatches(turn_id) WHERE resolved_at IS NULL;
+
+CREATE UNIQUE INDEX one_active_use_per_session
+ON session_uses(session_id) WHERE released_at IS NULL;
+
+CREATE UNIQUE INDEX one_local_record_per_codex_thread
+ON agent_sessions(codex_namespace, codex_thread_id)
+WHERE codex_thread_id IS NOT NULL;
+
+CREATE UNIQUE INDEX one_writer_per_physical_path
+ON workspace_accesses(physical_path_key)
+WHERE released_at IS NULL AND mode = 'write';
+```
+
+不按 running/unknown 等枚举圈定活跃范围，因此 delivery unknown、取消未确认、等待人、结果待验收不会漏出排他约束。
+
+codex_namespace 是受管历史的作用域。pending_ref 时 codex_thread_id 可空。归档仍保留原生引用唯一性。SessionUse 按 Attempt 关联，并校验原 Worker 和 Task 归属。
+
+严格读写互斥仍需事务检查：在 BEGIN IMMEDIATE 短事务中查询该 path 的所有未释放访问，校验 reader/writer 兼容性后插入；上面的 writer 索引不能独自保证读写互斥。路径标准化、大小写/符号链接和 repository 身份必须先统一。外部进程不受该数据库约束。
+
+归属不明期间保留旧记录和占用。重连后按稳定原生 ID、持久历史和本地派发记录核对。
+
+### 3.3 单一业务转换入口
+
+命令、配置协调、调度建议、外部观察都提交给 Application Transition Service。它统一：
+
+1. 验证授权、对象 revision、Hold 和占用。
+2. 在短事务中更新相关对象和 reservation。
+3. append 决策、Observation、Domain Event。
+4. 按需插入 outbox step。
+5. commit 后返回；不在事务内等待 Codex App Server 或 Git。
+
+Supervisor 的串行 mailbox 只是协调机制，数据库约束才覆盖所有入口。不要让 Event Ingestor、Scheduler 各维护一套可直接写状态的路径。
+
+## 4. 不可变 Artifact
+
+### 4.1 路径与版本
+
+```text
+state/
+├── runtime.db
+└── artifacts/<project-id>/
+    ├── project/context/<version-id>.json
+    ├── workers/<worker-id>/summaries/<summary-id>.json
+    ├── sessions/<session-id>/observations/<capture-id>.json
+    ├── tasks/<task-id>/contracts/<version-id>.json
+    ├── tasks/<task-id>/attempts/<attempt-id>/turns/<turn-id>/
+    │   ├── prompt.md
+    │   ├── responses/<capture-id>.md
+    │   └── results/<result-id>.json
+    ├── changesets/<changeset-id>/manifest.json
+    ├── reviews/<review-id>.json
+    ├── codex-history/<capture-id>.json
+    └── recovery/<capture-id>.json
+```
+
+同一 Turn 可多次读取输出，每次用新的 capture ID；同一 Attempt 多轮结果不覆盖 result.json。快照记录原生 thread、turn、适用的 item ID、来源、时间范围和缺失情况。Codex 服务侧历史与 Runtime 备份的 SQLite 和 Artifact 分别维护，依赖的关键证据按来源存入 Artifact。可按 hash 去重，但逻辑版本与引用不能丢失。
+
+### 4.2 写入与崩溃窗口
+
+1. 写临时文件并计算内容 hash，校验预期大小。
+2. fsync 文件，原子 rename 到新版本路径，再 fsync 目录。
+3. 在 SQLite 事务中登记 artifact 和依赖它的状态。
+4. 只有登记成功才推进依赖该证据的业务结论。
+
+rename 成功但事务没提交会留下孤立文件；启动扫描只列为 orphan candidate，不自动把它当成有效 Result，也不自动删除。只有来源、hash、关联 Action 可验证时才登记，否则交由人清理。
+
+数据库引用文件缺失或 hash 错误时保存 artifact_unavailable Hold，阻止依赖动作，但不重写历史验收记录。恢复必须验证备份清单中的所有被引用文件。备份使用一致 SQLite snapshot 加该快照引用的不可变文件集合，不直接复制仍在写入的裸数据库文件。
+
+## 5. Action、Observation、Domain Event
+
+```text
+Action：人或 Runtime 要做什么，例如 task.cancel。
+Observation：收到 RPC 响应、原生轮次事件、工具结果或历史查询。
+Domain Event：依据规则得出的业务变化，例如 cancellation_settled。
+```
+
+中断 RPC 的受理只记录为 Observation。业务结算附原生轮次终态、写入静止证据与决策来源。
+
+Action envelope 包含 action_id、project_id、actor、target、payload_ref、idempotency_key、expected_revision、created_at。客户端 key 负责 Runtime 的重复受理检查。应用层按原生 ID 对账 App Server 的执行；请求内容不一致但 key 相同时返回冲突。
+
+### 5.1 动作与步骤
+
+```mermaid
+stateDiagram-v2
+    [*] --> Accepted
+    Accepted --> Planned
+    Planned --> Executing
+    Executing --> Succeeded
+    Executing --> Failed
+    Executing --> OutcomeUnknown
+    OutcomeUnknown --> Reconciling
+    Reconciling --> Succeeded: evidence confirms effect
+    Reconciling --> Failed: evidence confirms no effect
+    Reconciling --> HumanRequired: unresolved
+    HumanRequired --> Succeeded: human finding with evidence
+    HumanRequired --> Failed: verified no effect
+```
+
+人决定重试时创建关联的新 Action/step，不能把旧 unknown 覆盖成“从未执行”。无法澄清却决定停止追查可追加 abandoned decision，但占用不因“放弃调查”自动释放。
+
+一个业务动作可以有多个持久步骤，例如取消包含冻结 dispatch、中断请求、证据捕获、结算。每一步分别保存 intent/observation，不能只在第一步记一条日志后连续做多个不可恢复副作用。
+
+### 5.2 outbox 与崩溃
+
+- 可安全发送的待执行 step 与领域状态同事务提交。
+- Executor 在发送前持久标记 dispatch_started；claim 超时或 daemon 重启不使已开始 step 自动回到可重发。
+- dispatch_started 后崩溃，即使实际还没发出，也按可能已发出处理，只读对账。
+- 收到响应后在事务中保存 Observation、派生状态、占用结算和 outbox 结果。
+- 网络调用期间不持 SQLite 写事务。
+- 取消与派发在 Worker 协调入口排序；取消先提交则尚未开始的发送被撤销，已经开始的发送必须视为可能迟到。
+- thread/start、turn/start、turn/steer、turn/interrupt、审批回复和 worktree 修改发生未知时先对账。重连后只响应仍能核实的审批。
+
+## 6. Context 与 Summary
+
+Project/Worker 上下文来自配置快照、人工决策、Task 输入、Result 验收、Session 引用、资源观察和 Artifact hash。新 Session 的上下文顺序：
+
+1. Project 当前有效目标与原则。
+2. Worker 角色与能力快照。
+3. 当前 Task 合同与输入 ChangeSet。
+4. 相关已确认事实及尚未解决的不确定性。
+5. 有来源、有覆盖范围的 Worker 摘要。
+6. 人显式选择的历史 Session 摘要。
+
+Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、artifact hashes、生成器版本和生成时间。摘要不得把 unknown 改写成成功。
+
+恢复摘要首先使用本地结构化事实和可读取证据；不得给正在恢复的 Agent 自动追加“请总结”prompt。若需要模型总结，必须是单独授权的摘要生成动作，不混入原 Task 或假装无副作用查询。
+
+## 7. 典型动作在三种数据形态中的变化
+
+| 动作 | SQLite | Artifact | 外部动作 |
+| --- | --- | --- | --- |
+| 加载配置 | digest、期望与有效状态、override | 版本化配置快照 | 无 |
+| 提交 Task | 任务、依赖、输入版本 | 合同与 Profile 快照 | 无 |
+| 分配 Worker 和准备目录 | assignment、Attempt、SessionUse、目录占用 | 基线与输入版本 | 需要时物化 Git worktree |
+| 创建 thread | 创建意图、原生引用或未知 | 关联证据和配置快照 | `thread/start` |
+| 派发或补话 | Turn、dispatch 或独立补话 Action | prompt、补话、响应 | `turn/start` 或 `turn/steer` |
+| 结果捕获与验收 | Result、ChangeSet、版本化验收及占用结算 | 原生结果、测试证据、变更快照 | 读取历史或目录 |
+| 等待审批与决定 | 待处理请求、Hold、人的决定 | 审批内容与依据 | 向仍有效的请求回复 |
+| 取消 | cancel request、冻结派发、分步证据和结算 | 最近输出与目录状态 | 需要时发 `turn/interrupt` |
+| 重连 | 原生 ID 对账、未结算记录和恢复决定 | 历史快照与恢复摘要 | 查历史，接回已核对的活跃线程 |
+| Session 归档与目录回收 | 本地归档，或授权、占用检查和删除动作 | 保留历史与最终目录状态 | 仅执行明确授权的回收 |
+
+配置 TOML 记录期望值。以上执行动作不回写配置。
+
+## 8. 保留与回收
+
+Task/Project 完成不删数据；资源回收、Session 归档、Artifact 清理各为独立显式动作。审计记录默认保留；备份和归档不能破坏引用。敏感原生对话、transcript 和代码快照按私有运行数据处理，不提交仓库、不输出凭据。
+
+业务终态、执行占用结算、资源回收是三个事务阶段，不允许为了“清理干净”合成一个隐式流程。

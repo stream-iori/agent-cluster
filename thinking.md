@@ -171,7 +171,7 @@ Worker A ──结果──▶ Leader ──追问──▶ Worker B
 Worker B ──结果──▶ Leader ──补充──▶ Worker A
 ~~~
 
-Leader 通过 Herdr 的 agent prompt、agent wait 和 agent read 完成调度、等待、读取和追问。应先向多个 Worker 投递 prompt，再分别等待，确保真正并行。
+Leader 通过 Herdr 的 `agent.prompt` 下发和追问任务，通过 `events.subscribe` 观察多个 Worker 的状态变化，并用 `agent.list` / `agent.get` 对账、用 `agent.read` 读取结果。应先向多个 Worker 投递 prompt，再统一观察，确保真正并行。支持 `agent.wait` 的新版 Herdr 可以把它作为单 Worker 等待能力，但不能把等待结果当成 Worker 的结构化报告。
 
 每个 Worker 任务应包含：
 
@@ -237,4 +237,3 @@ Leader 是人类的认知入口；Herdr 是 Leader 的执行和观察接口；Co
 ## 最终原则
 
 > 人类拥有目的和原则，Leader 拥有判断与编排，Worker 拥有探索与执行；任何证据都可以向上挑战框架，但任何 Agent 都不能静默改写人类的价值选择。
-

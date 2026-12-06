@@ -11,7 +11,7 @@ Agent Cluster 是一个运行在前台的轻量 Leader Runtime。它让人类只
 ## 项目能力
 
 - 通过 Herdr Unix Socket 的 NDJSON API 创建 pane、启动 Codex、发送 prompt、读取输出和关闭 pane；
-- 通过 `events.subscribe` 长连接接收状态通知，断线后重连，并用最新快照恢复运行状态；
+- 通过 `events.subscribe` 长连接接收状态通知，断线后重连，并用最新 `agent.list` 状态恢复运行状态；
 - 使用 Leader Profile 定义行动宪章、允许的 Task Profile、决策权和消息确认策略；
 - 使用 Task Profile 的 JSON Schema 校验任务输入，以固定 Markdown 章节约束 Worker 报告；
 - 使用 `markdown-it-py` 按 CommonMark 解析报告，再用 JSON Schema 生成和校验结构化 JSON；
@@ -19,7 +19,7 @@ Agent Cluster 是一个运行在前台的轻量 Leader Runtime。它让人类只
 - 原子写入、每个 run 的文件锁、Profile 快照和摘要保证状态可审计、可恢复；
 - 只关闭本次 run 明确拥有的 pane，并在关闭前保存最终状态和 transcript。
 
-> Herdr 0.8.0 没有 Worker inbox API。这里的 subscription 只是“状态可能变化”的通知信号；Runtime 收到信号后调用 `agent.get` / `agent.read` 获取信息，再写入 Agent Cluster 自己的结构化 inbox。
+> 当前验证过的 Herdr 0.9.1（protocol 22）没有 Worker result/inbox API。这里的 subscription 只是“状态可能变化”的通知信号；Runtime 收到信号后调用 `agent.list` / `agent.get` / `agent.read` 获取信息，再写入 Agent Cluster 自己的结构化 inbox。
 
 ## 使用场景
 
@@ -42,9 +42,11 @@ Agent Cluster 是一个运行在前台的轻量 Leader Runtime。它让人类只
 - macOS；
 - Python 3.11+；
 - `uv`；
-- Herdr 0.8.0（已实测 protocol 19）或兼容版本；
+- Herdr API protocol 19–22；当前实测版本为 Herdr 0.9.1（protocol 22）；
 - 在包含 `HERDR_ENV=1`、`HERDR_PANE_ID` 的 Herdr Leader pane 中运行；
 - Herdr 支持的交互式 Agent，目前默认是 `codex`。
+
+创建 run 时会读取 `herdr api schema --json`，并校验 protocol、schema version、Runtime 使用的 API 方法，以及 `pane.closed`、`pane.exited`、`pane.agent_status_changed` 订阅类型。版本号接近不等于兼容；缺少所需 API surface 时会拒绝创建 run。
 
 开发环境：
 
@@ -262,3 +264,5 @@ Herdr 协议测试使用本地 Unix Socket fake；真实集成测试应只在 He
 ## 当前边界
 
 当前版本仅支持 macOS 前台运行，没有 daemon、SQLite、HTTP 服务、Windows 支持、自由的 Worker 间聊天或可执行 Profile hook。它不会自动删除 worktree，也不会自动 commit、merge、publish 或 deploy。这些边界用于保留人的决策权并避免把一个本地 Leader 工作协议扩张成新的通用 Orchestrator。
+
+面向长期运行、大量 Worker、持久化 Project 和故障恢复的新 Runtime 设计见 [desgin/index.md](desgin/index.md)。该目录描述目标架构，不代表当前 Python 实现已经具备这些能力。

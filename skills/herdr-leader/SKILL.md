@@ -22,7 +22,7 @@ command -v agent-cluster
 
 If the environment check fails, explain that this workflow requires running inside Herdr and stop. Treat the installed CLI help and the bundled `herdr` skill as authoritative if syntax differs from the examples below.
 
-Herdr 0.8.0 has lifecycle subscriptions but no Worker inbox endpoint. Agent Cluster therefore treats `events.subscribe` as a wake-up signal, then uses `agent.get` and `agent.read` to reconcile state and collect a result. The structured inbox referenced below is the durable Agent Cluster run inbox, not a Herdr API.
+Agent Cluster supports Herdr API protocol 19–22 and currently verifies against Herdr 0.9.1 / protocol 22. Run creation checks the installed API schema for every method and subscription the Runtime requires. Protocol 22 has lifecycle subscriptions and `agent.wait`, but no Worker result/inbox endpoint. Agent Cluster therefore treats `events.subscribe` as a wake-up signal, then uses `agent.list`, `agent.get`, and `agent.read` to reconcile state and collect a result. The structured inbox referenced below is the durable Agent Cluster run inbox, not a Herdr API.
 
 ## Frame before delegating
 
@@ -111,7 +111,7 @@ agent-cluster inbox list <run-id>
 agent-cluster inbox ack <run-id> <message-id> --resolution "incorporated into synthesis"
 ```
 
-`run watch` reconciles a fresh Herdr snapshot before subscribing, so restarting the foreground command recovers from missed transient events without resending prompts.
+`run watch` reconciles the latest Herdr `agent.list` state before subscribing, so restarting the foreground command recovers from missed transient events without resending prompts.
 
 ## Read, validate, and follow up
 
@@ -124,7 +124,7 @@ agent-cluster task show <run-id> <task-id>
 
 Treat `idle`, `done`, `blocked`, and `unknown` only as scheduling evidence. Determine completion from the response, artifacts, diffs, and tests.
 
-Use Herdr event subscriptions for runtime facts such as pane lifecycle, output matches, layout changes, and agent status when operating through the socket API. Do not treat a subscription event as a Worker result. Inspect the installed `herdr api schema` before relying on an inbox or result endpoint; if an explicit structured result channel exists, prefer it over terminal transcript parsing. Otherwise use `agent read` and the Markdown result contract. Do not assume that another agent framework's inbox is part of Herdr.
+Use Herdr event subscriptions for runtime facts such as pane lifecycle and agent status when operating through the socket API. `agent wait` may be used for a single Worker when the negotiated API provides it, but neither a wait response nor a subscription event is a Worker result. Inspect the installed `herdr api schema` before relying on an inbox or result endpoint; if an explicit structured result channel exists, prefer it over terminal transcript parsing. Otherwise use `agent read` and the Markdown result contract. Do not assume that another agent framework's inbox is part of Herdr.
 
 If the result is invalid or incomplete, send a bounded follow-up without silently redispatching the original task:
 
