@@ -90,9 +90,10 @@ impl Codex {
         thread: &Thread,
         cwd: &Path,
         prompt: &str,
-        writer: bool,
-        interactive: bool,
+        message_id: &str,
+        spec: &crate::contracts::TaskSpec,
     ) -> Result<StartedTurn> {
+        let (writer, interactive) = (spec.writer, spec.interactive);
         let thread_id = &thread.id;
         if interactive {
             self.rpc.interactive(thread_id);
@@ -103,9 +104,15 @@ impl Codex {
             json!({"type":"readOnly","networkAccess":false})
         };
         let mut params = json!({"threadId":thread_id,"cwd":cwd,"input":[{"type":"text","text":prompt}],
-            "approvalPolicy":approval_policy(writer,interactive),"sandboxPolicy":sandbox});
+            "approvalPolicy":approval_policy(writer,interactive),"sandboxPolicy":sandbox,"clientUserMessageId":message_id});
         if !writer {
             params["outputSchema"] = json!({"type":"object","properties":{"help_text":{"type":"string"},"prompt_text":{"type":"string"}},"required":["help_text","prompt_text"],"additionalProperties":false});
+            if spec.choices {
+                params["outputSchema"] = json!({"type":"object","properties":{
+                    "question":{"type":"string"},"options":{"type":"array","items":{"type":"object",
+                    "properties":{"id":{"type":"string"},"label":{"type":"string"}},"required":["id","label"],"additionalProperties":false}}},
+                    "required":["question","options"],"additionalProperties":false});
+            }
             if interactive {
                 params["collaborationMode"] = json!({"mode":"plan","settings":{"model":thread.model.as_deref().context("thread did not report a model")?}});
             }
@@ -144,10 +151,11 @@ impl Codex {
         store: &crate::store::Store,
         task_id: &str,
     ) -> Result<CompletedTurn> {
-        let mut buffered = started.buffered.into_iter();
+        let mut buffered = self.rpc.take_deferred().into_iter().chain(started.buffered);
         let mut answers = Answers::default();
         let mut controls = tokio::time::interval(std::time::Duration::from_millis(100));
         let mut interrupt = None;
+        let mut steering = HashMap::new();
         let mut file_changes = HashMap::new();
         loop {
             let message = match buffered.next() {
@@ -161,6 +169,13 @@ impl Codex {
                                 "threadId": thread_id, "turnId": started.id,
                             })).await?);
                         }
+                        if steering.is_empty() && let Some(action) = store.claim_steer(task_id, &started.id)? {
+                            let input = String::from_utf8(store.read_artifact(&action.artifact_id)?)?;
+                            let rpc_id = self.rpc.request("turn/steer",json!({"threadId":thread_id,
+                                "expectedTurnId":started.id,"clientUserMessageId":action.action_id,
+                                "input":[{"type":"text","text":input}]})).await?;
+                            steering.insert(rpc_id,action.action_id);
+                        }
                         if let Some((id, reply)) = store.next_reply(task_id, &self.rpc.connection_id)? {
                             self.rpc.send(reply).await?;
                             store.mark_reply_sent(&id)?;
@@ -169,6 +184,19 @@ impl Codex {
                     }
                 },
             };
+            if message.get("method").is_none()
+                && let Some(id) = message["id"].as_u64().and_then(|id| steering.remove(&id))
+            {
+                let state = if message["result"]["turnId"] == started.id {
+                    "acknowledged"
+                } else if message.get("error").is_some() {
+                    "rejected"
+                } else {
+                    "delivery_unknown"
+                };
+                store.mark_steer(&id, state)?;
+                continue;
+            }
             if interrupt.is_some() && message.get("id").and_then(Value::as_u64) == interrupt {
                 if message.get("error").is_some() {
                     store.hold(
@@ -248,6 +276,7 @@ impl Codex {
                         == Some(&started.id) =>
                 {
                     let turn = &message["params"]["turn"];
+                    store.reconcile_controls(task_id, turn)?;
                     return completed_turn(turn, answers);
                 }
                 _ => {}

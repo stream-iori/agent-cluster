@@ -18,8 +18,14 @@ pub struct TaskSpec {
     #[serde(default, skip_serializing_if = "is_false")]
     pub interactive: bool,
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub repo: PathBuf,
     pub base_commit: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub choices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_choice: Option<SelectedChoice>,
     pub input_changeset: Option<String>,
     pub evaluation: Option<String>,
 }
@@ -32,6 +38,9 @@ impl TaskSpec {
             "idempotency_key must contain 1 to 128 bytes and no control characters"
         );
         validate_text(&self.goal, "goal")?;
+        if let Some(scope) = &self.scope {
+            validate_text(scope, "scope")?;
+        }
         ensure!(self.repo.is_absolute(), "repo must be an absolute path");
         ensure!(
             [40, 64].contains(&self.base_commit.len())
@@ -45,7 +54,56 @@ impl TaskSpec {
             self.evaluation.is_none() || self.input_changeset.is_some(),
             "evaluation requires an input_changeset"
         );
+        ensure!(
+            !self.choices || !self.writer && !self.interactive,
+            "choices mode is read-only and returns its answer as an artifact"
+        );
         Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedChoice {
+    pub artifact_id: String,
+    pub option_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choices {
+    pub question: String,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+}
+
+impl Choices {
+    pub fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            text.len() <= MAX_TEXT_BYTES,
+            "choices payload exceeds the size limit"
+        );
+        let value: Self = serde_json::from_str(text)?;
+        validate_text(&value.question, "question")?;
+        ensure!(
+            (2..=16).contains(&value.options.len()),
+            "provide 2 to 16 choices"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for option in &value.options {
+            ensure!(
+                crate::store::valid_id(&option.id) && ids.insert(&option.id),
+                "invalid or duplicate option ID"
+            );
+            validate_text(&option.label, "option label")?;
+        }
+        Ok(value)
     }
 }
 

@@ -2,7 +2,7 @@ use std::io::Write;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tempfile::NamedTempFile;
 
@@ -18,6 +18,7 @@ struct Artifact {
     sha256: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Evaluation {
     pub(super) change_set: String,
     pub(super) report_id: String,

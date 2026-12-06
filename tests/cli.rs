@@ -18,6 +18,10 @@ const FOLLOW_UP_HELP: &str = "First change.\nFollow-up example.\n";
 
 #[derive(Clone, Copy)]
 enum Reply {
+    ApprovalDisconnect(bool),
+    ThreadCreationLost,
+    Choices,
+    Selected,
     Interactive,
     First,
     FollowUp,
@@ -291,11 +295,14 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
     let initialize = receive(&mut socket, "initialize").await;
     send(
         &mut socket,
-        json!({"id": initialize["id"], "result": {"codexHome": "/test-codex-home"}}),
+        json!({"id": initialize["id"], "result": {"codexHome": "/tmp"}}),
     )
     .await;
     receive(&mut socket, "initialized").await;
     let thread = receive(&mut socket, "thread/start").await;
+    if matches!(reply, Reply::ThreadCreationLost) {
+        return;
+    }
     assert_eq!(thread["params"]["approvalPolicy"], "never");
     assert_eq!(thread["params"]["sandbox"], "read-only");
     let thread_id = format!("thread-{index}");
@@ -314,7 +321,39 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
         false
     );
 
+    if let Reply::ApprovalDisconnect(observed) = reply {
+        send(&mut socket, turn_result(&request, &turn_id)).await;
+        if observed {
+            send(
+                &mut socket,
+                json!({"id":12,"method":"item/commandExecution/requestApproval","params":{
+                    "threadId":thread_id,"turnId":turn_id,"itemId":"shell"
+                }}),
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        return;
+    }
     let payload = match reply {
+        Reply::Choices => {
+            json!({"question":"Which format?","options":[{"id":"json","label":"JSON"},{"id":"text","label":"Plain text"}]})
+        }
+        Reply::Selected => {
+            assert!(
+                request["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("selected_choice")
+            );
+            assert!(
+                request["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Plain text")
+            );
+            json!({"help_text":FIRST_HELP,"prompt_text":FIRST_PROMPT})
+        }
         Reply::Interactive | Reply::First => {
             json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT})
         }
@@ -327,6 +366,7 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
         }
         Reply::Invalid => json!({"help_text": FIRST_HELP, "path": "../other"}),
         Reply::Disconnect => return,
+        Reply::ThreadCreationLost | Reply::ApprovalDisconnect(_) => unreachable!(),
         Reply::ForeignCompletion => {
             send(&mut socket, turn_result(&request, &turn_id)).await;
             send(&mut socket, terminal(&thread_id, "some-other-turn")).await;
@@ -343,6 +383,17 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
         )
         .await;
         send(&mut socket, turn_result(&request, &turn_id)).await;
+        let steer = receive(&mut socket, "turn/steer").await;
+        assert_eq!(steer["params"]["expectedTurnId"], turn_id);
+        assert_eq!(
+            steer["params"]["input"][0]["text"],
+            "Keep the original baseline."
+        );
+        send(
+            &mut socket,
+            json!({"id":steer["id"],"result":{"turnId":turn_id}}),
+        )
+        .await;
         assert_eq!(
             read(&mut socket).await,
             json!({"id":"choice","result":{"answers":{"format":{"answers":["JSON"]}}}})
@@ -585,7 +636,7 @@ async fn serve_recovery_connection(
     let initialize = receive(&mut socket, "initialize").await;
     send(
         &mut socket,
-        json!({"id": initialize["id"], "result": {"codexHome": "/test-codex-home"}}),
+        json!({"id": initialize["id"], "result": {"codexHome": "/tmp"}}),
     )
     .await;
     receive(&mut socket, "initialized").await;
@@ -769,6 +820,37 @@ async fn answers_an_early_request_once_and_preserves_worker_occupancy() {
         .await
         .unwrap();
     assert!(!rejected.status.success());
+    let input = fixture.root.join("steer.txt");
+    fs::write(&input, "Keep the original baseline.").unwrap();
+    let invalid = [
+        "task",
+        "steer",
+        &task,
+        "--expected-turn-id",
+        "old-turn",
+        "--input-file",
+        input.to_str().unwrap(),
+        "--idempotency-key",
+        "s",
+    ];
+    assert!(!fixture.cli(&invalid).await.status.success());
+    let valid = [
+        "task",
+        "steer",
+        &task,
+        "--expected-turn-id",
+        "turn-0",
+        "--input-file",
+        input.to_str().unwrap(),
+        "--idempotency-key",
+        "s",
+    ];
+    let submitted = json_output(fixture.cli(&valid).await);
+    assert_eq!(submitted["state"], "queued");
+    assert_eq!(
+        json_output(fixture.cli(&valid).await)["action_id"],
+        submitted["action_id"]
+    );
     let answers = fixture.root.join("answers.json");
     fs::write(&answers, r#"{"format":{"answers":["JSON"]}}"#).unwrap();
     let args = [
@@ -810,5 +892,560 @@ async fn answers_an_early_request_once_and_preserves_worker_occupancy() {
         json_output(fixture.cli(&["task", "input-requests", &task]).await)[0]["state"],
         "sent_closed"
     );
+    let detail = json_output(fixture.cli(&["task", "execution", &task]).await);
+    assert_eq!(detail["steer_actions"][0]["state"], "acknowledged");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn resident_runtime_dispatches_offline_submissions_and_queries_them_by_project() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("runtime.toml");
+    let repo = json!(fixture.repo);
+    let socket = json!(fixture.socket);
+    fs::write(
+        &conf,
+        format!(
+            r#"
+[runtime]
+max_active_executions=1
+[app_server]
+socket_path={socket}
+history_namespace="test"
+[projects.alpha]
+repositories=[{repo}]
+[projects.alpha.workers.default]
+[projects.beta]
+repositories=[{repo}]
+[projects.beta.workers.default]
+"#
+        ),
+    )
+    .unwrap();
+    let config = conf.to_str().unwrap();
+    let path = fixture.root.join("queued.json");
+    fs::write(&path, fixture.spec("shared-key").to_string()).unwrap();
+    let spec = path.to_str().unwrap();
+    let submit = |project| {
+        [
+            "task",
+            "submit",
+            "--config",
+            config,
+            "--project",
+            project,
+            "--spec",
+            spec,
+        ]
+    };
+    let first = json_output(fixture.cli(&submit("alpha")).await);
+    let id = text(&first, "task_id");
+    assert_eq!(first["status"], "queued");
+    assert_eq!(
+        json_output(fixture.cli(&submit("alpha")).await)["task_id"],
+        id
+    );
+    let other = json_output(fixture.cli(&submit("beta")).await);
+    assert_ne!(other["task_id"], id);
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["task", "cancel", text(&other, "task_id")])
+                .await
+        )["status"],
+        "canceled"
+    );
+
+    fs::write(&path, fixture.spec("next-key").to_string()).unwrap();
+    let second = json_output(fixture.cli(&submit("alpha")).await);
+    assert_eq!(second["status"], "queued");
+    let page = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "list",
+                "--project",
+                "alpha",
+                "--query",
+                "TEST FIXTURE",
+                "--status",
+                "queued",
+                "--limit",
+                "1",
+            ])
+            .await,
+    );
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let cursor = text(&page, "next_cursor");
+    let next = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "list",
+                "--project",
+                "alpha",
+                "--query",
+                "TEST FIXTURE",
+                "--status",
+                "queued",
+                "--limit",
+                "1",
+                "--cursor",
+                cursor,
+            ])
+            .await,
+    );
+    assert_ne!(next["items"][0]["task_id"], page["items"][0]["task_id"]);
+    assert!(next["next_cursor"].is_null());
+    assert!(
+        !fixture
+            .cli(&["task", "list", "--project", "beta", "--cursor", cursor])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["task", "cancel", text(&second, "task_id")])
+                .await
+        )["status"],
+        "canceled"
+    );
+
+    let mut command = fixture.command();
+    let mut service = command
+        .args(["runtime", "serve", "--config", config])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let status = json_output(fixture.cli(&["task", "status", id]).await);
+        if status["attention"] == json!(["backend_unavailable"]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let server = fixture.serve(vec![Reply::First]);
+    server.await.unwrap();
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let detail = json_output(fixture.cli(&["task", "execution", id]).await);
+        if detail["task"]["status"] == "completed" {
+            assert_eq!(detail["task"]["project_id"], "alpha");
+            assert_eq!(detail["output_artifacts"].as_array().unwrap().len(), 3);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    service.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn choices_artifact_can_be_selected_by_a_follow_up_task() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::Choices, Reply::Selected]);
+    let mut spec = fixture.spec("choices");
+    spec["choices"] = json!(true);
+    let a = json_output(fixture.run(&spec).await);
+    assert_eq!(a["status"], "completed", "{a}");
+    let a_id = text(&a, "task_id");
+    let artifacts = json_output(fixture.cli(&["task", "artifacts", a_id]).await);
+    let choice = artifact_id(&artifacts, "choices");
+    let mut spec = fixture.spec("selected");
+    spec["selected_choice"] = json!({"artifact_id":choice,"option_id":"text"});
+    let b = json_output(fixture.run(&spec).await);
+    assert_eq!(b["status"], "completed", "{b}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_dispatch_ack_is_recovered_by_client_id_and_old_snapshot_stays_frozen() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::Disconnect]);
+    let original = json_output(fixture.run(&fixture.spec("lost-ack")).await);
+    let id = text(&original, "task_id");
+    assert!(original["turn_id"].is_null());
+    server.await.unwrap();
+    let backup = fixture.root.join("backup");
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["runtime", "backup", "--out", backup.to_str().unwrap()])
+                .await
+        )["state"],
+        "backed_up"
+    );
+    let db = rusqlite::Connection::open(fixture.state.join("runtime.db")).unwrap();
+    let message: String = db
+        .query_row(
+            "SELECT client_message_id FROM dispatch_identities WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fs::remove_file(&fixture.socket).unwrap();
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let workspace = fixture.worktree(id);
+    let replay = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut conn = accept_async(conn).await.unwrap();
+        let init = receive(&mut conn, "initialize").await;
+        send(
+            &mut conn,
+            json!({"id":init["id"],"result":{"codexHome":"/tmp"}}),
+        )
+        .await;
+        receive(&mut conn, "initialized").await;
+        let turn = json!({"id":"turn-0","status":"completed","items":[
+            {"id":"input","type":"userMessage","clientId":message},
+            {"id":"answer","type":"agentMessage","phase":"final_answer","text":json!({"help_text":FIRST_HELP,"prompt_text":FIRST_PROMPT}).to_string()}
+        ]});
+        let thread =
+            json!({"id":"thread-0","cwd":workspace,"status":{"type":"idle"},"turns":[turn]});
+        for _ in 0..2 {
+            let req = receive(&mut conn, "thread/read").await;
+            send(
+                &mut conn,
+                json!({"id":req["id"],"result":{"thread":thread}}),
+            )
+            .await;
+        }
+        let req = receive(&mut conn, "thread/turns/list").await;
+        send(&mut conn, json!({"id":req["id"],"result":{"data":[turn]}})).await;
+    });
+    let recovered = recover_task(&fixture, id).await;
+    assert_eq!(recovered["turn_id"], "turn-0");
+    assert_eq!(recovered["status"], "completed");
+    replay.await.unwrap();
+
+    let restored = fixture.root.join("restored");
+    let run = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-cluster"));
+        cmd.arg("--state").arg(&restored).args(args);
+        cmd
+    };
+    assert_eq!(
+        json_output(
+            run(&["runtime", "restore", "--from", backup.to_str().unwrap()])
+                .output()
+                .await
+                .unwrap()
+        )["state"],
+        "restore_quarantine"
+    );
+    let old = json_output(run(&["task", "status", id]).output().await.unwrap());
+    assert!(old["turn_id"].is_null());
+    assert!(
+        old["attention"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("restore_quarantine"))
+    );
+    assert!(
+        !run(&[
+            "task",
+            "recover",
+            id,
+            "--socket",
+            fixture.socket.to_str().unwrap()
+        ])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success()
+    );
+    assert!(
+        !run(&["task", "cancel", id])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn explicit_workspace_reclaim_retains_verified_change_set() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::First, Reply::FollowUp]);
+    let first = json_output(fixture.run(&fixture.spec("retained")).await);
+    let id = text(&first, "task_id");
+    let artifacts = json_output(fixture.cli(&["task", "artifacts", id]).await);
+    let patch = artifact_id(&artifacts, "change_set");
+    let report = fixture.root.join("report.json");
+    fs::write(&report, r#"{"reason":"evaluation hint"}"#).unwrap();
+    let registered = json_output(
+        fixture
+            .cli(&[
+                "artifact",
+                "register",
+                "--task",
+                id,
+                "--kind",
+                "evaluation",
+                "--file",
+                report.to_str().unwrap(),
+            ])
+            .await,
+    );
+    assert!(
+        !fixture
+            .cli(&["workspace", "remove", "--task", id])
+            .await
+            .status
+            .success()
+    );
+    fs::write(
+        fixture.worktree(id).join("untracked.txt"),
+        "external change",
+    )
+    .unwrap();
+    assert!(
+        !fixture
+            .cli(&["workspace", "remove", "--task", id, "--confirm"])
+            .await
+            .status
+            .success()
+    );
+    fs::remove_file(fixture.worktree(id).join("untracked.txt")).unwrap();
+    let removed = json_output(
+        fixture
+            .cli(&["workspace", "remove", "--task", id, "--confirm"])
+            .await,
+    );
+    assert_eq!(removed["exists"], false);
+    assert_eq!(removed["git_registered"], false);
+    assert!(removed["reclaimed_at_ms"].is_i64());
+    let mut spec = fixture.spec("after-reclaim");
+    spec["input_changeset"] = json!(patch);
+    spec["evaluation"] = registered["artifact_id"].clone();
+    assert_eq!(json_output(fixture.run(&spec).await)["status"], "completed");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn disk_reserve_blocks_dispatch_and_preserves_queued_cancel() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("low-space.toml");
+    fs::write(
+        &conf,
+        format!(
+            r#"
+[runtime]
+max_active_executions=1
+min_settlement_free_bytes=9223372036854775807
+[app_server]
+socket_path={}
+history_namespace="test"
+[projects.default]
+repositories=[{}]
+[projects.default.workers.default]
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let config = conf.to_str().unwrap();
+    let spec = fixture.root.join("disk-task.json");
+    fs::write(&spec, fixture.spec("disk-task").to_string()).unwrap();
+    let task = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "submit",
+                "--config",
+                config,
+                "--spec",
+                spec.to_str().unwrap(),
+            ])
+            .await,
+    );
+    let id = text(&task, "task_id");
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut conn = accept_async(conn).await.unwrap();
+        let init = receive(&mut conn, "initialize").await;
+        send(
+            &mut conn,
+            json!({"id":init["id"],"result":{"codexHome":"/tmp"}}),
+        )
+        .await;
+        receive(&mut conn, "initialized").await;
+        assert!(
+            conn.next()
+                .await
+                .is_none_or(|item| !item.is_ok_and(|value| value.is_text()))
+        );
+    });
+    let mut service = fixture
+        .command()
+        .args(["runtime", "serve", "--config", config])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let task = json_output(fixture.cli(&["task", "status", id]).await);
+        if task["attention"] == json!(["disk_pressure"]) {
+            assert_eq!(task["status"], "queued");
+            assert!(task["thread_id"].is_null());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let capacity = json_output(
+        fixture
+            .cli(&["runtime", "status", "--config", config])
+            .await,
+    );
+    assert_eq!(capacity["disk_pressure"], true);
+    assert_eq!(capacity["tasks"]["queued"], 1);
+    assert_eq!(
+        json_output(fixture.cli(&["task", "cancel", id]).await)["status"],
+        "canceled"
+    );
+    server.await.unwrap();
+    service.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn can_abandon_isolated_preparation_before_dispatch() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::ThreadCreationLost, Reply::First]);
+    let task = json_output(fixture.run(&fixture.spec("before-dispatch")).await);
+    let id = text(&task, "task_id");
+    assert_eq!(task["attention"], json!(["thread_creation_unknown"]));
+    let abandoned = json_output(fixture.cli(&["task", "abandon-preparation", id]).await);
+    assert_eq!(abandoned["reason_code"], "preparation_abandoned");
+    assert!(fixture.worktree(id).exists());
+    assert_eq!(
+        json_output(fixture.run(&fixture.spec("next-after-abandon")).await)["status"],
+        "completed"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_requires_a_fresh_answer_to_an_approval_on_the_new_connection() {
+    for observed in [true, false] {
+        check_approval_after_recovery(observed).await;
+    }
+}
+
+async fn check_approval_after_recovery(observed: bool) {
+    let fixture = Fixture::new();
+    let first = fixture.serve(vec![Reply::ApprovalDisconnect(observed)]);
+    let mut spec = fixture.spec("approval-reconnect");
+    spec["interactive"] = json!(true);
+    let task = json_output(fixture.run(&spec).await);
+    let id = text(&task, "task_id");
+    first.await.unwrap();
+    let old = json_output(fixture.cli(&["task", "approvals", id]).await);
+    let previous = if observed {
+        assert_eq!(old[0]["state"], "stale");
+        Some(text(&old[0], "request_id"))
+    } else {
+        assert_eq!(old, json!([]));
+        None
+    };
+    fs::remove_file(&fixture.socket).unwrap();
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let workspace = fixture.worktree(id);
+    let resumed = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let mut conn = accept_async(conn).await.unwrap();
+        let init = receive(&mut conn, "initialize").await;
+        send(
+            &mut conn,
+            json!({"id":init["id"],"result":{"codexHome":"/tmp"}}),
+        )
+        .await;
+        receive(&mut conn, "initialized").await;
+        let thread = json!({"id":"thread-0","cwd":workspace,"status":{"type":"active"}});
+        let turn = json!({"id":"turn-0","status":"inProgress","items":[]});
+        let inspect = receive(&mut conn, "thread/read").await;
+        send(&mut conn,json!({"id":55,"method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"thread-0","turnId":"turn-0","itemId":"shell","availableDecisions":["decline"]}})).await;
+        send(
+            &mut conn,
+            json!({"id":inspect["id"],"result":{"thread":thread}}),
+        )
+        .await;
+        let list = receive(&mut conn, "thread/turns/list").await;
+        send(&mut conn, json!({"id":list["id"],"result":{"data":[turn]}})).await;
+        let resume = receive(&mut conn, "thread/resume").await;
+        send(
+            &mut conn,
+            json!({"id":resume["id"],"result":{"thread":thread,"approvalPolicy":"never",
+            "sandbox":{"type":"readOnly","networkAccess":false}}}),
+        )
+        .await;
+        let list = receive(&mut conn, "thread/turns/list").await;
+        send(&mut conn, json!({"id":list["id"],"result":{"data":[turn]}})).await;
+        assert_eq!(
+            read(&mut conn).await,
+            json!({"id":55,"result":{"decision":"decline"}})
+        );
+        send(&mut conn,json!({"method":"serverRequest/resolved","params":{"threadId":"thread-0","requestId":55}})).await;
+        let output = json!({"help_text":FIRST_HELP,"prompt_text":FIRST_PROMPT}).to_string();
+        send(
+            &mut conn,
+            json!({"method":"item/completed","params":{"threadId":"thread-0","turnId":"turn-0",
+            "item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":output}}}),
+        )
+        .await;
+        send(&mut conn, terminal("thread-0", "turn-0")).await;
+    });
+    let mut command = fixture.command();
+    command.args([
+        "task",
+        "recover",
+        id,
+        "--socket",
+        fixture.socket.to_str().unwrap(),
+        "--timeout-seconds",
+        "10",
+    ]);
+    let recover = tokio::spawn(async move { command.output().await.unwrap() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let fresh = loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let approvals = json_output(fixture.cli(&["task", "approvals", id]).await);
+        if let Some(request) = approvals
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["state"] == "pending")
+        {
+            break text(request, "request_id").to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    if let Some(previous) = previous {
+        assert_ne!(fresh, previous);
+        assert!(
+            !fixture
+                .cli(&["approval", "respond", previous, "--decision", "decline"])
+                .await
+                .status
+                .success()
+        );
+    }
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["approval", "respond", &fresh, "--decision", "decline"])
+                .await
+        )["state"],
+        "queued"
+    );
+    assert_eq!(json_output(recover.await.unwrap())["status"], "completed");
+    resumed.await.unwrap();
 }

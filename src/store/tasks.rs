@@ -20,6 +20,8 @@ const TASK_FIELDS: &str = "task_id, status, attention, reason, thread_id, turn_i
 pub struct TaskStatus {
     pub task_id: String,
     pub worker_id: String,
+    pub project_id: String,
+    pub reason_code: Option<&'static str>,
     pub status: String,
     pub attention: Vec<String>,
     pub reason: Option<String>,
@@ -31,6 +33,12 @@ pub struct TaskStatus {
     pub updated_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub elapsed_ms: Option<i64>,
+}
+
+impl TaskStatus {
+    pub fn runner_key(&self) -> String {
+        super::worker_key(&self.project_id, &self.worker_id)
+    }
 }
 
 pub struct RecordedTask {
@@ -55,12 +63,18 @@ pub(crate) struct RecoveryContext {
 }
 
 impl Store {
-    fn task_fields(&self) -> Result<String> {
+    pub(super) fn task_fields(&self) -> Result<String> {
         let migrated: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'worker_id')",
             [],
             |row| row.get(0),
         )?;
+        let projects: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'project_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        let project = if projects { "project_id" } else { "'default'" };
         let worker = if migrated { "worker_id" } else { "'default'" };
         let has_cancellation: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'task_cancellations')",
@@ -68,24 +82,26 @@ impl Store {
             |row| row.get(0),
         )?;
         if has_cancellation {
-            let fields = TASK_FIELDS.replacen("status", "CASE WHEN EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 1) THEN 'canceled' ELSE status END", 1);
+            let fields = TASK_FIELDS.replacen("status", "CASE WHEN EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 1) THEN 'canceled' ELSE status END AS status", 1);
             Ok(format!(
-                "{fields}, {worker}, EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 0)"
+                "{fields}, {worker} AS worker_key, EXISTS(SELECT 1 FROM task_cancellations c WHERE c.task_id = tasks.task_id AND c.confirmed = 0), {project} AS project_id"
             ))
         } else {
-            Ok(format!("{TASK_FIELDS}, {worker}, 0"))
+            Ok(format!(
+                "{TASK_FIELDS}, {worker} AS worker_key, 0, {project} AS project_id"
+            ))
         }
     }
 
-    pub fn by_submission(&self, key: &str) -> Result<Option<RecordedTask>> {
+    pub fn by_submission(&self, project: &str, key: &str) -> Result<Option<RecordedTask>> {
         Ok(self
             .db
             .query_row(
                 &format!(
-                    "SELECT {} FROM tasks WHERE idempotency_key = ?1",
+                    "SELECT {} FROM tasks WHERE project_id = ?1 AND idempotency_key = ?2",
                     self.task_fields()?
                 ),
-                [key],
+                [project, key],
                 recorded_task,
             )
             .optional()?)
@@ -106,12 +122,19 @@ impl Store {
     }
 
     pub fn status(&self, task_id: &str) -> Result<TaskStatus> {
-        let task = self.task(task_id)?;
-        if task.view.finished_at_ms.is_some() || !task.view.attention.is_empty() {
+        let mut task = self.task(task_id)?;
+        if self.is_quarantined() && task.view.finished_at_ms.is_none() {
+            task.view.attention.push("restore_quarantine".to_owned());
+            return Ok(task.view);
+        }
+        if task.view.finished_at_ms.is_some()
+            || task.phase == "queued"
+            || !task.view.attention.is_empty()
+        {
             return Ok(task.view);
         }
 
-        if let Ok(lock) = File::open(self.root.join(worker_lock_name(&task.view.worker_id)?))
+        if let Ok(lock) = File::open(self.root.join(worker_lock_name(&task.view.runner_key())?))
             && lock.try_lock_shared().is_ok()
         {
             let mut current = self.task(task_id)?;
@@ -124,10 +147,11 @@ impl Store {
                     _ => "runner_stopped",
                 };
                 current.view.attention.push(attention.to_owned());
-                current.view.reason = Some("The foreground runner exited before settlement".into());
+                current.view.reason = Some("The task runner exited before settlement".into());
             }
             return Ok(current.view);
         }
+        task.view.attention.extend(self.waiting_for_human(task_id)?);
         Ok(task.view)
     }
 
@@ -147,7 +171,7 @@ impl Store {
         let active: Option<String> = self
             .db
             .query_row(
-                "SELECT task_id FROM tasks WHERE worker_id = ?1 AND finished_at_ms IS NULL",
+                "SELECT task_id FROM tasks WHERE worker_id = ?1 AND finished_at_ms IS NULL AND phase <> 'queued'",
                 [worker],
                 |row| row.get(0),
             )
@@ -190,7 +214,12 @@ impl Store {
         )?)
     }
 
-    pub fn start_dispatch(&mut self, task_id: &str, recovery: &RecoveryContext) -> Result<bool> {
+    pub fn start_dispatch(
+        &mut self,
+        task_id: &str,
+        recovery: &RecoveryContext,
+        client_message_id: &str,
+    ) -> Result<bool> {
         let tx = self.db.transaction()?;
         let changed = tx.execute(
             "UPDATE tasks SET phase = 'dispatching', updated_at_ms = ?2
@@ -204,6 +233,10 @@ impl Store {
         tx.execute(
             "INSERT INTO task_recovery (task_id, context_json) VALUES (?1, ?2)",
             params![task_id, serde_json::to_string(recovery)?],
+        )?;
+        tx.execute(
+            "INSERT INTO dispatch_identities VALUES (?1, ?2)",
+            params![task_id, client_message_id],
         )?;
         tx.commit()?;
         Ok(true)
@@ -255,6 +288,17 @@ impl Store {
         )? == 1)
     }
 
+    pub fn abandon_preparation(&self, id: &str) -> Result<()> {
+        ensure_one(self.db.execute(
+            "UPDATE tasks SET status='failed',phase='finished',attention=NULL,
+            reason='Preparation explicitly abandoned',updated_at_ms=?2,finished_at_ms=?2
+            WHERE task_id=?1 AND phase IN ('creating_thread','thread_ready') AND turn_id IS NULL
+              AND NOT EXISTS(SELECT 1 FROM dispatch_identities WHERE task_id=?1)
+              AND NOT EXISTS(SELECT 1 FROM task_recovery WHERE task_id=?1)",
+            params![id, now_ms()],
+        )?)
+    }
+
     pub fn request_cancel(&mut self, task_id: &str) -> Result<TaskStatus> {
         self.task(task_id)?;
         let tx = self
@@ -266,6 +310,19 @@ impl Store {
              AND finished_at_ms IS NULL AND phase <> 'settling'",
             params![task_id, now_ms()],
         )?;
+        let now = now_ms();
+        let canceled = tx.execute(
+            "UPDATE tasks SET phase='finished',status='failed',reason='Canceled by caller',
+                finished_at_ms=?2,updated_at_ms=?2 WHERE task_id=?1 AND phase='queued'
+                AND EXISTS(SELECT 1 FROM task_cancellations WHERE task_id=?1)",
+            params![task_id, now],
+        )?;
+        if canceled == 1 {
+            tx.execute(
+                "UPDATE task_cancellations SET confirmed=1 WHERE task_id=?1",
+                [task_id],
+            )?;
+        }
         tx.commit()?;
         Ok(self.task(task_id)?.view)
     }
@@ -370,23 +427,45 @@ impl Store {
     }
 }
 
-fn recorded_task(row: &Row<'_>) -> rusqlite::Result<RecordedTask> {
+pub(super) fn recorded_task(row: &Row<'_>) -> rusqlite::Result<RecordedTask> {
     let submitted_at_ms: i64 = row.get(7)?;
     let finished_at_ms: Option<i64> = row.get(10)?;
     let mut attention: Vec<String> = row.get::<_, Option<String>>(2)?.into_iter().collect();
     if row.get::<_, bool>(17)? && finished_at_ms.is_none() {
         attention.push("cancel_requested".into());
     }
+    let project_id: String = row.get(18)?;
+    let worker_key: String = row.get(16)?;
+    let worker_id = worker_key
+        .split_once('.')
+        .map_or(worker_key.as_str(), |(_, worker)| worker)
+        .to_owned();
+    let status: String = row.get(1)?;
+    let native_status: Option<String> = row.get(6)?;
+    let reason: Option<String> = row.get(3)?;
+    let reason_code = match (status.as_str(), native_status.as_deref()) {
+        ("failed", None) if reason.as_deref() == Some("Preparation explicitly abandoned") => {
+            Some("preparation_abandoned")
+        }
+        ("canceled", _) => Some("canceled_by_request"),
+        ("failed", Some("failed")) => Some("native_failed"),
+        ("failed", Some("interrupted")) => Some("native_interrupted"),
+        ("failed", Some("completed")) => Some("required_artifact_invalid"),
+        ("failed", _) => Some("execution_failed"),
+        _ => None,
+    };
     Ok(RecordedTask {
         view: TaskStatus {
             task_id: row.get(0)?,
-            worker_id: row.get(16)?,
-            status: row.get(1)?,
+            worker_id,
+            project_id,
+            reason_code,
+            status,
             attention,
-            reason: row.get(3)?,
+            reason,
             thread_id: row.get(4)?,
             turn_id: row.get(5)?,
-            native_status: row.get(6)?,
+            native_status,
             submitted_at_ms,
             started_at_ms: row.get(8)?,
             updated_at_ms: row.get(9)?,
@@ -409,7 +488,7 @@ fn ensure_one(changed: usize) -> Result<()> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -441,6 +520,9 @@ mod tests {
                 writer: true,
                 interactive: false,
                 goal: "test".into(),
+                scope: None,
+                choices: false,
+                selected_choice: None,
                 repo: "/tmp".into(),
                 base_commit: "1".repeat(40),
                 input_changeset: None,

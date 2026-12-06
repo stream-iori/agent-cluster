@@ -1,4 +1,8 @@
 mod artifacts;
+mod backup;
+mod controls;
+mod queries;
+mod queue;
 mod requests;
 mod tasks;
 
@@ -8,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+pub(crate) use self::queries::TaskFilters;
 pub(crate) use self::tasks::{RecordedTask, RecoveryContext, TaskStatus};
 
+const TASK_SCHEMA: &str = include_str!("task_schema.sql");
 const SCHEMA: &str = include_str!("schema.sql");
 
 pub struct Store {
@@ -38,28 +44,71 @@ impl Store {
 
     fn open_writable(path: &Path, flags: OpenFlags) -> Result<Self> {
         let root = private_directory(path)?;
+        match root.join(backup::QUARANTINE).symlink_metadata() {
+            Ok(_) => anyhow::bail!("restored backup is quarantined for read-only reconciliation"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut db = Connection::open_with_flags(root.join("runtime.db"), flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF;")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut columns = tx.prepare("SELECT name FROM pragma_table_info('tasks')")?;
         let names = columns
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(columns);
-        let _migration_lock = if !names.is_empty() && !names.iter().any(|name| name == "worker_id")
-        {
-            let lock = lock_file(&root.join("runner.lock"))?
-                .context("stop the old foreground runner before upgrading")?;
-            tx.execute_batch(
-                "ALTER TABLE tasks ADD COLUMN worker_id TEXT NOT NULL DEFAULT 'default';",
-            )?;
-            Some(lock)
-        } else {
-            None
-        };
+        let migrating = !names.iter().any(|name| name == "project_id");
+        let mut legacy_locks = Vec::new();
+        if names.is_empty() {
+            tx.execute_batch(TASK_SCHEMA)?;
+        } else if migrating {
+            let workers = if names.iter().any(|name| name == "worker_id") {
+                let mut query = tx.prepare("SELECT id FROM workers")?;
+                query
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                vec!["default".to_owned()]
+            };
+            for worker in workers {
+                legacy_locks.push(
+                    lock_file(&root.join(worker_lock_name(&worker)?))?
+                        .context("stop the old foreground runners before upgrading")?,
+                );
+            }
+            if !names.iter().any(|name| name == "worker_id") {
+                tx.execute_batch(
+                    "ALTER TABLE tasks ADD COLUMN worker_id TEXT NOT NULL DEFAULT 'default';",
+                )?;
+            }
+            tx.execute_batch(&TASK_SCHEMA.replace("IF NOT EXISTS tasks", "tasks_upgrade"))?;
+            let fields = "task_id,worker_id,idempotency_key,spec_hash,spec_json,repo,base_commit,
+                status,phase,attention,reason,thread_id,turn_id,native_status,settlement_json,
+                submitted_at_ms,started_at_ms,updated_at_ms,finished_at_ms";
+            tx.execute_batch(&format!(
+                "INSERT INTO tasks_upgrade ({fields}) SELECT {fields} FROM tasks;
+                DROP TABLE tasks; ALTER TABLE tasks_upgrade RENAME TO tasks;"
+            ))?;
+        }
+        let needs_artifact_upgrade = tx.query_row(
+            "SELECT instr(sql, 'steer_input') = 0 FROM sqlite_master WHERE type='table' AND name='artifacts'",
+            [], |row| row.get::<_,bool>(0),
+        ).optional()?.unwrap_or(false);
+        if needs_artifact_upgrade {
+            tx.execute_batch("ALTER TABLE artifacts RENAME TO artifacts_upgrade;")?;
+        }
         tx.execute_batch(SCHEMA)?;
+        if needs_artifact_upgrade {
+            tx.execute_batch("INSERT INTO artifacts SELECT * FROM artifacts_upgrade; DROP TABLE artifacts_upgrade;
+                CREATE INDEX IF NOT EXISTS artifacts_by_task ON artifacts(task_id);")?;
+        }
+        ensure!(
+            !migrating || !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "invalid database references after migration"
+        );
         tx.commit()?;
+        db.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(Self { root, db })
     }
 
@@ -88,13 +137,28 @@ impl Store {
     }
 }
 
+pub(crate) fn worker_key(project: &str, worker: &str) -> String {
+    if project == "default" {
+        worker.to_owned()
+    } else {
+        format!("{project}.{worker}")
+    }
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 fn worker_lock_name(worker: &str) -> Result<String> {
     ensure!(
-        !worker.is_empty()
-            && worker.len() <= 64
-            && worker
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        worker.split_once('.').map_or_else(
+            || valid_id(worker),
+            |(project, name)| valid_id(project) && valid_id(name)
+        ),
         "invalid worker ID"
     );
     Ok(if worker == "default" {
@@ -102,6 +166,22 @@ fn worker_lock_name(worker: &str) -> Result<String> {
     } else {
         format!("runner-{worker}.lock")
     })
+}
+
+pub(crate) fn execution_mode(root: &Path, serve: bool) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("runtime.lock"))?;
+    let result = if serve {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    result.context("state directory is in use by an incompatible Runtime mode")?;
+    Ok(file)
 }
 
 fn lock_file(path: &Path) -> Result<Option<File>> {

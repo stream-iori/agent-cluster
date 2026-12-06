@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use crate::contracts::sha256;
+use crate::contracts::{Choices, TaskSpec, sha256};
 
 use super::Store;
 
@@ -22,6 +22,79 @@ pub struct Artifact {
 }
 
 impl Store {
+    pub fn validate_task_inputs(&self, project: &str, spec: &TaskSpec, repo: &Path) -> Result<()> {
+        self.selected_choice(project, spec)?;
+        let Some(id) = &spec.input_changeset else {
+            return Ok(());
+        };
+        let patch = self.artifact(id)?;
+        ensure!(
+            patch.kind == "change_set",
+            "input_changeset must refer to a ChangeSet"
+        );
+        let task = self.task(&patch.task_id)?;
+        ensure!(
+            task.view.status == "completed"
+                && task.view.project_id == project
+                && task.repo.as_deref() == Some(repo)
+                && task.base_commit == spec.base_commit,
+            "input ChangeSet requires a completed task from the same repository and base commit within the same project"
+        );
+        if let Some(id) = &spec.evaluation {
+            let report = self.artifact(id)?;
+            ensure!(
+                report.kind == "evaluation" && report.task_id == patch.task_id,
+                "evaluation must belong to the task that produced the input ChangeSet"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn selected_choice(
+        &self,
+        project: &str,
+        spec: &TaskSpec,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(selection) = &spec.selected_choice else {
+            return Ok(None);
+        };
+        let artifact = self.artifact(&selection.artifact_id)?;
+        let source = self.task(&artifact.task_id)?;
+        ensure!(
+            artifact.kind == "choices"
+                && source.view.project_id == project
+                && source.view.status == "completed",
+            "selected choice requires a completed choices artifact in the same project"
+        );
+        let bytes = self.read_artifact(&artifact.artifact_id)?;
+        let choices = Choices::parse(std::str::from_utf8(&bytes)?)?;
+        let option = choices
+            .options
+            .iter()
+            .find(|option| option.id == selection.option_id)
+            .context("unknown option ID")?;
+        Ok(Some(
+            serde_json::json!({"question":choices.question,"option":option,"artifact_id":artifact.artifact_id}),
+        ))
+    }
+
+    pub fn complete_choices(&mut self, task: &str, choices: &Choices) -> Result<bool> {
+        let artifact = self.stage_artifact(task, "choices", &serde_json::to_vec(choices)?)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count=tx.execute("UPDATE tasks SET phase='finished',status='completed',native_status='completed',
+           attention=NULL,reason=NULL,finished_at_ms=?2,updated_at_ms=?2 WHERE task_id=?1 AND phase='running'
+           AND NOT EXISTS(SELECT 1 FROM task_cancellations WHERE task_id=?1)",
+           params![task,super::tasks::now_ms()])?;
+        if count == 0 {
+            return Ok(false);
+        }
+        index_artifact(&tx, &artifact)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn register_evaluation(&mut self, task_id: &str, body: &[u8]) -> Result<Artifact> {
         let evaluation: serde_json::Value =
             serde_json::from_slice(body).context("evaluation must be valid JSON")?;
@@ -74,7 +147,7 @@ impl Store {
     ) -> Result<Artifact> {
         let digest = sha256(body);
         let artifact = Artifact {
-            artifact_id: sha256(format!("{task_id}\n{kind}\n{digest}").as_bytes()),
+            artifact_id: artifact_id(task_id, kind, &digest),
             task_id: task_id.to_owned(),
             kind: kind.to_owned(),
             sha256: digest,
@@ -111,6 +184,10 @@ fn artifact(row: &Row<'_>) -> rusqlite::Result<Artifact> {
     })
 }
 
+pub(super) fn artifact_id(task_id: &str, kind: &str, digest: &str) -> String {
+    sha256(format!("{task_id}\n{kind}\n{digest}").as_bytes())
+}
+
 pub(super) fn index_artifact(db: &Connection, artifact: &Artifact) -> Result<()> {
     db.execute(
         "INSERT INTO artifacts (artifact_id, task_id, kind, sha256, size_bytes)
@@ -126,7 +203,7 @@ pub(super) fn index_artifact(db: &Connection, artifact: &Artifact) -> Result<()>
     Ok(())
 }
 
-fn read_verified(path: &Path, artifact: &Artifact) -> Result<Vec<u8>> {
+pub(super) fn read_verified(path: &Path, artifact: &Artifact) -> Result<Vec<u8>> {
     let file = File::open(path)
         .with_context(|| format!("artifact {} is unavailable", artifact.artifact_id))?;
     let mut bytes = Vec::new();

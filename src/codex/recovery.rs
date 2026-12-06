@@ -7,6 +7,47 @@ use serde_json::{Value, json};
 use super::{Answers, Codex, CompletedTurn, StartedTurn, completed_turn};
 
 impl Codex {
+    pub(crate) fn observe_human_requests(&mut self, thread: &str) {
+        self.rpc.interactive(thread);
+    }
+
+    pub(crate) async fn find_dispatched_turn(
+        &mut self,
+        thread: &str,
+        workspace: &Path,
+        client_id: &str,
+    ) -> Result<String> {
+        let id = self
+            .rpc
+            .request(
+                "thread/read",
+                json!({"threadId":thread,"includeTurns":true}),
+            )
+            .await?;
+        let (result, _) = self.rpc.response(id, |_| false).await?;
+        verify_thread(&result, thread, workspace)?;
+        let turns = result["thread"]["turns"]
+            .as_array()
+            .context("turn history unavailable")?;
+        let mut matched = turns.iter().filter(|turn| {
+            turn["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["type"] == "userMessage" && item["clientId"] == client_id)
+            })
+        });
+        let id = matched
+            .next()
+            .and_then(|turn| turn["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .context("dispatch client message is absent from verified history")?;
+        ensure!(
+            matched.next().is_none(),
+            "dispatch client message matches multiple turns"
+        );
+        Ok(id.to_owned())
+    }
+
     pub async fn inspect_thread(&mut self, thread_id: &str, workspace: &Path) -> Result<bool> {
         self.rpc.observe_only(thread_id);
         let result = loop {
@@ -229,12 +270,24 @@ impl Codex {
             turn.buffered.len() + events.len() <= 256,
             "too many buffered recovery events"
         );
-        turn.buffered.extend(events);
+        let mut deferred = self.rpc.take_deferred();
+        deferred.extend(events);
+        turn.buffered.extend(deferred);
         Ok(result)
     }
 }
 
 impl StartedTurn {
+    pub fn prepend(&mut self, previous: &mut Self) -> Result<()> {
+        ensure!(
+            previous.id == self.id && previous.buffered.len() + self.buffered.len() <= 256,
+            "invalid observation backlog during subscription"
+        );
+        previous.buffered.append(&mut self.buffered);
+        self.buffered = std::mem::take(&mut previous.buffered);
+        Ok(())
+    }
+
     pub fn known(id: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -252,7 +305,7 @@ impl StartedTurn {
                 .iter()
                 .map(|item| {
                     json!({
-                        "method": "item/completed",
+                        "method": if item["type"]=="fileChange" && item["status"]=="inProgress" { "item/started" } else { "item/completed" },
                         "params": { "threadId": thread_id, "turnId": self.id, "item": item }
                     })
                 })

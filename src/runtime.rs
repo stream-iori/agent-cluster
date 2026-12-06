@@ -1,6 +1,11 @@
+mod capacity;
 mod recovery;
+mod supervisor;
 
-pub(crate) use self::recovery::recover;
+pub(crate) use supervisor::serve;
+
+pub(crate) use self::capacity::status as capacity_status;
+pub(crate) use self::recovery::{reconcile_restored, recover};
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -28,7 +33,7 @@ pub async fn run(
 ) -> Result<TaskStatus> {
     let spec_json = serde_json::to_string(spec)?;
     let spec_hash = sha256(spec_json.as_bytes());
-    if let Some(task) = store.by_submission(&spec.idempotency_key)? {
+    if let Some(task) = store.by_submission("default", &spec.idempotency_key)? {
         verify_spec(&task, &spec_hash, worker)?;
         if task.phase != "settling" {
             return store.status(&task.view.task_id);
@@ -37,7 +42,7 @@ pub async fn run(
 
     let Some(runner_lock) = store.try_lock_runner(worker)? else {
         let task = store
-            .by_submission(&spec.idempotency_key)?
+            .by_submission("default", &spec.idempotency_key)?
             .context("another task is using this Runtime")?;
         verify_spec(&task, &spec_hash, worker)?;
         return store.status(&task.view.task_id);
@@ -45,7 +50,7 @@ pub async fn run(
 
     // Read the record again while holding the runner lock. A prior invocation may
     // have finished, or fallen out of the connection while we acquired it.
-    if let Some(task) = store.by_submission(&spec.idempotency_key)? {
+    if let Some(task) = store.by_submission("default", &spec.idempotency_key)? {
         verify_spec(&task, &spec_hash, worker)?;
         let task_id = &task.view.task_id;
         if task.phase == "settling" {
@@ -61,7 +66,16 @@ pub async fn run(
     );
     let socket = private_socket(socket)?;
     let task_id = store.create_task(spec, &spec_json, &spec_hash, worker)?;
-    execute(store, &task_id, spec, &socket, namespace, turn_timeout).await?;
+    execute(
+        store,
+        &task_id,
+        spec,
+        &socket,
+        namespace,
+        turn_timeout,
+        None,
+    )
+    .await?;
     Ok(store.task(&task_id)?.view)
 }
 
@@ -72,18 +86,25 @@ async fn execute(
     socket: &Path,
     namespace: &str,
     turn_timeout: Duration,
+    connected: Option<Codex>,
 ) -> Result<()> {
     let (workspace, before, prompt) = match prepare(store, task_id, spec) {
         Ok(prepared) => prepared,
         Err(error) => return store.fail(task_id, &format!("Preparation failed: {error:#}"), None),
     };
-    let mut codex = match timeout(CONTROL_TIMEOUT, Codex::connect(socket, spec.interactive)).await {
-        Ok(Ok(client)) => client,
-        Ok(Err(error)) => {
-            return store.fail(task_id, &format!("Connection failed: {error:#}"), None);
-        }
-        Err(_) => return store.fail(task_id, "App Server handshake timed out", None),
+    let mut codex = match connected {
+        Some(codex) => codex,
+        None => match timeout(CONTROL_TIMEOUT, Codex::connect(socket, spec.interactive)).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => {
+                return store.fail(task_id, &format!("Connection failed: {error:#}"), None);
+            }
+            Err(_) => return store.fail(task_id, "App Server handshake timed out", None),
+        },
     };
+    if store.cancellation_requested(task_id)? {
+        return store.finish_cancellation(task_id, None);
+    }
     let Some(codex_home) = codex.codex_home.clone() else {
         return store.fail(task_id, "App Server did not report its history home", None);
     };
@@ -124,20 +145,15 @@ async fn execute(
     if let Err(error) = store.bind_thread(task_id, &thread.id) {
         return store.hold(task_id, "thread_identity_conflict", &format!("{error:#}"));
     }
-    if !store.start_dispatch(task_id, &recovery)? {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    if !store.start_dispatch(task_id, &recovery, &message_id)? {
         return store.finish_cancellation(task_id, None);
     }
 
     let deadline = Instant::now() + turn_timeout;
     let started = match timeout_at(
         deadline,
-        codex.start_turn(
-            &thread,
-            &workspace.path,
-            &prompt,
-            spec.writer,
-            spec.interactive,
-        ),
+        codex.start_turn(&thread, &workspace.path, &prompt, &message_id, spec),
     )
     .await
     {
@@ -158,6 +174,7 @@ async fn execute(
     )
     .await;
     store.stale_requests(task_id)?;
+    store.close_steers(task_id, result.as_ref().is_ok_and(Result::is_ok))?;
     let completed = match result {
         Ok(Ok(completed)) => completed,
         Ok(Err(error)) => return store.hold(task_id, "execution_unknown", &format!("{error:#}")),
@@ -205,6 +222,34 @@ fn settle_terminal(
         return store.fail(task_id, &reason, Some(&completed.status));
     }
 
+    if store.stored_spec(task_id)?.choices {
+        let unchanged = workspace.read_files().is_ok_and(|files| files == before);
+        if !unchanged {
+            return store.hold(task_id, "workspace_changed", "The choices worktree changed");
+        }
+        let parsed = completed
+            .output
+            .as_deref()
+            .context("no final choices output")
+            .and_then(crate::contracts::Choices::parse);
+        return match parsed {
+            Ok(choices) => match store.complete_choices(task_id, &choices) {
+                Ok(true) => Ok(()),
+                Ok(false) => store.finish_cancellation(task_id, Some("completed")),
+                Err(error) => store.mark_recovery_observation(
+                    task_id,
+                    "completed",
+                    Some("settlement_pending"),
+                    Some(&format!("{error:#}")),
+                ),
+            },
+            Err(error) => store.fail(
+                task_id,
+                &format!("Invalid choices output: {error:#}"),
+                Some("completed"),
+            ),
+        };
+    }
     let edits = match if writer {
         workspace.read_files()
     } else {
@@ -253,37 +298,23 @@ fn prepare(
     spec: &TaskSpec,
 ) -> Result<(Workspace, FileEdits, String)> {
     let repo = repository_root(&spec.repo)?;
-    let (patch, evaluation) = match &spec.input_changeset {
-        Some(id) => {
-            let artifact = store.artifact(id)?;
-            ensure!(
-                artifact.kind == "change_set",
-                "input_changeset must refer to a ChangeSet"
-            );
-            let task = store.task(&artifact.task_id)?;
-            ensure!(
-                task.view.status == "completed"
-                    && task.repo.as_ref() == Some(&repo)
-                    && task.base_commit == spec.base_commit,
-                "input ChangeSet requires a completed task from the same repository and base commit"
-            );
-            let evaluation = match &spec.evaluation {
-                Some(id) => {
-                    let report = store.artifact(id)?;
-                    ensure!(
-                        report.kind == "evaluation" && report.task_id == artifact.task_id,
-                        "evaluation must belong to the task that produced the input ChangeSet"
-                    );
-                    Some(serde_json::from_slice::<serde_json::Value>(
-                        &store.read_artifact(id)?,
-                    )?)
-                }
-                None => None,
-            };
-            (Some(store.read_artifact(id)?), evaluation)
-        }
-        None => (None, None),
-    };
+    let project = store.task(task_id)?.view.project_id;
+    store.validate_task_inputs(&project, spec, &repo)?;
+    let selected_choice = store.selected_choice(&project, spec)?;
+    let patch = spec
+        .input_changeset
+        .as_deref()
+        .map(|id| store.read_artifact(id))
+        .transpose()?;
+    let evaluation = spec
+        .evaluation
+        .as_deref()
+        .map(|id| {
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<serde_json::Value>(
+                &store.read_artifact(id)?,
+            )?)
+        })
+        .transpose()?;
     let workspace = Workspace::prepare(
         store.root(),
         task_id,
@@ -292,17 +323,21 @@ fn prepare(
         patch.as_deref(),
     )?;
     let before = workspace.read_files()?;
-    let input = json!({"goal": spec.goal, "files": before, "evaluation": evaluation});
+    let input = json!({"goal": spec.goal, "scope": spec.scope, "files": before, "evaluation": evaluation,"selected_choice":selected_choice});
     let prompt = format!(
         concat!(
             "Prepare the proposed help.txt and prompt.md updates for the CLI fixture. ",
             "Return the full replacement text for each file as the two fields in the output schema. ",
             "Keep any unaffected content. All source text and the optional evaluation are provided ",
-            "below. Perform the change in the JSON answer without using tools.\n\n{}"
+            "below. Apply changes only in the JSON answer. Keep tools read-only.\n\n{}"
         ),
         input
     );
-    let prompt = if spec.writer {
+    let prompt = if spec.choices {
+        format!(
+            "Return the question and choices as JSON using the requested schema. Use distinct short IDs made of letters, digits, hyphens or underscores. Do not change files. Request: {input}"
+        )
+    } else if spec.writer {
         format!(
             "Use apply_patch directly to edit only help.txt and prompt.md in this worktree. Do not use shell commands, background tools or subagents. Keep unaffected content. Task data: {input}"
         )
@@ -376,11 +411,29 @@ fn private_socket(path: &Path) -> Result<PathBuf> {
 pub(crate) fn cancel(store: &mut Store, task_id: &str) -> Result<TaskStatus> {
     let status = store.request_cancel(task_id)?;
     if status.finished_at_ms.is_none()
-        && let Some(_lock) = store.try_lock_runner(&status.worker_id)?
+        && let Some(_lock) = store.try_lock_runner(&status.runner_key())?
     {
         settle_unsent_cancel(store, task_id)?;
     }
     store.status(task_id)
+}
+
+pub(crate) fn abandon_preparation(store: &Store, id: &str) -> Result<TaskStatus> {
+    let task = store.task(id)?;
+    if task.view.reason_code == Some("preparation_abandoned") {
+        return Ok(task.view);
+    }
+    let _lease = store
+        .try_lock_runner(&task.view.runner_key())?
+        .context("the task runner is still active")?;
+    ensure!(
+        matches!(task.phase.as_str(), "creating_thread" | "thread_ready"),
+        "preparation cannot be proven finished"
+    );
+    let repo = task.repo.context("missing task repository")?;
+    Workspace::existing(store.root(), id, repo, &task.base_commit).read_files()?;
+    store.abandon_preparation(id)?;
+    store.status(id)
 }
 
 fn settle_unsent_cancel(store: &mut Store, task_id: &str) -> Result<()> {

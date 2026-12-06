@@ -298,3 +298,123 @@ fn checked_git(operation: &str, output: Output) -> Result<Vec<u8>> {
     );
     Ok(output.stdout)
 }
+
+impl Workspace {
+    fn registered(&self) -> Result<bool> {
+        let listing = git_bytes(&self.repo, &["worktree", "list", "--porcelain", "-z"])?;
+        let path = self.path.to_str().context("worktree path must be UTF-8")?;
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.strip_prefix(b"worktree ") == Some(path.as_bytes())))
+    }
+
+    fn absent(&self) -> Result<bool> {
+        match self.path.symlink_metadata() {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn verify_capture(&self, patch: &[u8]) -> Result<()> {
+        ensure!(
+            self.registered()? && self.path != self.repo,
+            "directory is not the registered task worktree"
+        );
+        self.check_changes()?;
+        ensure!(
+            self.patch()? == patch,
+            "worktree no longer matches the registered ChangeSet"
+        );
+        Ok(())
+    }
+
+    fn remove_captured(&self, patch: &[u8]) -> Result<()> {
+        self.verify_capture(patch)?;
+        git(
+            &self.repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                "--",
+                self.path.to_str().context("invalid worktree path")?,
+            ],
+        )?;
+        ensure!(
+            self.absent()? && !self.registered()?,
+            "Git worktree removal could not be verified"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn inspect_task(store: &crate::store::Store, id: &str) -> Result<serde_json::Value> {
+    let task = store.task(id)?;
+    let path = store.root().join("worktrees").join(id);
+    let (requested, removed) = store.reclaim_state(id)?;
+    let registered = if let Some(repo) = task.repo {
+        Workspace::existing(store.root(), id, repo, &task.base_commit)
+            .registered()
+            .ok()
+    } else {
+        None
+    };
+    let artifact = store
+        .artifacts(id)?
+        .into_iter()
+        .find(|a| a.kind == "change_set")
+        .map(|a| a.artifact_id);
+    Ok(
+        serde_json::json!({"task_id":id,"path":path,"exists":path.symlink_metadata().is_ok(),"git_registered":registered,
+        "task_status":task.view.status,"change_set":artifact,"reclaim_requested_at_ms":requested,"reclaimed_at_ms":removed}),
+    )
+}
+
+pub(crate) fn reclaim_task(
+    store: &crate::store::Store,
+    id: &str,
+    confirm: bool,
+) -> Result<serde_json::Value> {
+    ensure!(confirm, "workspace removal requires --confirm");
+    let task = store.task(id)?;
+    ensure!(
+        task.view.status == "completed" && task.view.finished_at_ms.is_some(),
+        "workspace is not eligible for reclamation"
+    );
+    let workspace = Workspace::existing(
+        store.root(),
+        id,
+        task.repo.context("no recorded repository")?,
+        &task.base_commit,
+    );
+    let parent = workspace.path.parent().context("invalid worktree path")?;
+    ensure!(parent.canonicalize()? == parent, "worktree parent changed");
+    ensure!(id.parse::<uuid::Uuid>().is_ok(), "invalid managed task ID");
+    let _lease = store
+        .try_lock_runner(&format!("reclaim-{id}"))?
+        .context("workspace reclamation is in progress")?;
+    let (requested, removed) = store.reclaim_state(id)?;
+    if removed.is_some() {
+        ensure!(
+            workspace.absent()? && !workspace.registered()?,
+            "reclaimed path is present again"
+        );
+        return inspect_task(store, id);
+    }
+    if requested.is_some() && workspace.absent()? && !workspace.registered()? {
+        store.finish_reclaim(id)?;
+        return inspect_task(store, id);
+    }
+    let artifact = store
+        .artifacts(id)?
+        .into_iter()
+        .find(|a| a.kind == "change_set")
+        .context("a verified ChangeSet is required for reclamation")?;
+    let patch = store.read_artifact(&artifact.artifact_id)?;
+    workspace.verify_capture(&patch)?;
+    store.request_reclaim(id)?;
+    workspace.remove_captured(&patch)?;
+    store.finish_reclaim(id)?;
+    inspect_task(store, id)
+}

@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use super::Store;
 
 impl Store {
+    pub(super) fn has_human_requests(&self) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_requests')", [], |row| row.get(0))?)
+    }
+
     pub fn record_request(
         &self,
         task: &str,
@@ -31,6 +35,9 @@ impl Store {
 
     pub fn list_requests(&self, task: &str, approvals: bool) -> Result<Vec<Value>> {
         self.task(task)?;
+        if !self.has_human_requests()? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.db.prepare(
             "SELECT request_id,method,payload,state,approval_allowed FROM human_requests
              WHERE task_id=?1 AND (method <> 'item/tool/requestUserInput') = ?2 ORDER BY rowid",
@@ -44,10 +51,12 @@ impl Store {
                 row.get::<_, bool>(4)?,
             ))
         })?;
+        let quarantined = self.is_quarantined();
         rows.map(|row| {
             let (id, method, payload, state, allowed) = row?;
+            let frozen = quarantined && matches!(state.as_str(),"pending"|"queued"|"sending"|"sent");
             Ok(json!({"request_id":id,"method":method,"params":serde_json::from_str::<Value>(&payload)?,
-                "state":state,"accept_allowed":allowed}))
+                "state":if frozen {"restore_quarantine"} else {&state},"accept_allowed":allowed && !frozen}))
         }).collect()
     }
 
@@ -63,7 +72,7 @@ impl Store {
         ).optional()?.context("request is unavailable or already answered")?;
         let status = self.task(&task)?.view;
         ensure!(
-            self.try_lock_runner(&status.worker_id)?.is_none(),
+            self.try_lock_runner(&status.runner_key())?.is_none(),
             "request owner is disconnected"
         );
         let payload: Value = serde_json::from_str(&payload)?;

@@ -13,6 +13,7 @@ pub(super) struct RpcConnection {
     pub(super) connection_id: String,
     interactive_thread: Option<String>,
     recovery_thread: Option<String>,
+    deferred: Vec<Value>,
 }
 
 impl RpcConnection {
@@ -29,7 +30,12 @@ impl RpcConnection {
             connection_id: uuid::Uuid::new_v4().to_string(),
             interactive_thread: None,
             recovery_thread: None,
+            deferred: Vec::new(),
         })
+    }
+
+    pub(super) fn take_deferred(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.deferred)
     }
 
     pub(super) fn interactive(&mut self, thread_id: &str) {
@@ -77,6 +83,17 @@ impl RpcConnection {
                     "too many events before the turn acknowledgement"
                 );
                 buffered.push(message);
+            } else if self
+                .interactive_thread
+                .as_deref()
+                .is_some_and(|thread| message["params"]["threadId"] == thread)
+                && (human_method(&message) || message["method"] == "serverRequest/resolved")
+            {
+                ensure!(
+                    self.deferred.len() < 256,
+                    "too many pending requests during reconciliation"
+                );
+                self.deferred.push(message);
             }
         }
     }

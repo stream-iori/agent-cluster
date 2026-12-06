@@ -1,5 +1,6 @@
 mod cli;
 mod codex;
+mod config;
 mod contracts;
 mod runtime;
 mod store;

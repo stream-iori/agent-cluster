@@ -1,10 +1,12 @@
 mod evaluation;
 mod fixture;
+mod parallel;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -30,8 +32,22 @@ const ADD_EXAMPLE: &str = concat!(
 struct Args {
     #[arg(long)]
     runtime: PathBuf,
-    #[arg(long)]
-    socket: PathBuf,
+    #[arg(long, required_unless_present = "config", conflicts_with = "config")]
+    socket: Option<PathBuf>,
+    #[arg(long, requires = "repo")]
+    config: Option<PathBuf>,
+    #[arg(long, requires = "config")]
+    repo: Option<PathBuf>,
+    #[arg(long, default_value = "default")]
+    project: String,
+    #[arg(long, default_value = "default")]
+    worker: String,
+    /// Submit three independent steps and report their current state.
+    #[arg(long, requires = "config", value_delimiter = ',')]
+    parallel_workers: Option<Vec<String>>,
+    /// Explicitly replace this failed parallel task with one new submission.
+    #[arg(long, requires = "parallel_workers")]
+    retry_failed: Option<String>,
     #[arg(long)]
     state: PathBuf,
     #[arg(long)]
@@ -43,13 +59,29 @@ struct Args {
 
 struct Demo {
     runtime: PathBuf,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
+    config: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    project: String,
+    worker: String,
     state: PathBuf,
     directory: PathBuf,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Run {
+    #[serde(default = "extension_version")]
+    version: u32,
+    #[serde(default)]
+    repo: Option<PathBuf>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    worker: Option<String>,
+    #[serde(default)]
+    result_a: Option<Evaluation>,
+    #[serde(default)]
+    result_b: Option<Evaluation>,
     run_id: String,
     base_commit: String,
     key_a: String,
@@ -60,7 +92,11 @@ struct Run {
     evaluation_b: Option<String>,
 }
 
-#[derive(Deserialize)]
+const fn extension_version() -> u32 {
+    1
+}
+
+#[derive(Deserialize, Serialize)]
 struct TaskStatus {
     task_id: String,
     status: String,
@@ -108,15 +144,30 @@ fn main() -> Result<()> {
             .canonicalize()
             .context("locate the agent-cluster binary")?,
         socket: args.socket,
+        config: args.config,
+        repo: args.repo.map(fs::canonicalize).transpose()?,
+        project: args.project,
+        worker: args.worker,
         state,
         directory,
     };
+    if let Some(workers) = args.parallel_workers {
+        return parallel::run(&demo, &args.run_id, &workers, args.retry_failed.as_deref());
+    }
     let mut run = demo.load_or_initialize(&args.run_id)?;
     let a = demo.submit(&run, &run.key_a, ADD_FORMAT, None)?;
     record_id(&mut run.task_a, &a.task_id)?;
     demo.save(&run)?;
+    let a = demo.wait(a)?;
+    if demo.report_pending(&run, &a)? {
+        return Ok(());
+    }
     require_completed(&a)?;
-    let first = demo.evaluate(&a.task_id)?;
+    if run.result_a.is_none() {
+        run.result_a = Some(demo.evaluate(&a.task_id)?);
+        demo.save(&run)?;
+    }
+    let first = run.result_a.clone().context("missing saved evaluation A")?;
     ensure!(
         !first.passed,
         "step A must leave the JSON example for step B"
@@ -138,8 +189,16 @@ fn main() -> Result<()> {
     let b = demo.submit(&run, &run.key_b, ADD_EXAMPLE, Some(&first))?;
     record_id(&mut run.task_b, &b.task_id)?;
     demo.save(&run)?;
+    let b = demo.wait(b)?;
+    if demo.report_pending(&run, &b)? {
+        return Ok(());
+    }
     require_completed(&b)?;
-    let second = demo.evaluate(&b.task_id)?;
+    if run.result_b.is_none() {
+        run.result_b = Some(demo.evaluate(&b.task_id)?);
+        demo.save(&run)?;
+    }
+    let second = run.result_b.clone().context("missing saved evaluation B")?;
     record_id(&mut run.evaluation_b, &second.report_id)?;
     demo.save(&run)?;
     ensure!(
@@ -149,7 +208,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({
-            "run_id": run.run_id, "status": "passed", "base_commit": run.base_commit,
+            "run_id": run.run_id, "status": "passed", "base_commit": run.base_commit, "extension_version": run.version,
             "task_a": run.task_a, "task_b": run.task_b, "evaluation_a": run.evaluation_a,
             "evaluation_b": run.evaluation_b, "change_set_a": first.change_set,
             "change_set_b": second.change_set, "help": second.stdout,
@@ -172,14 +231,24 @@ impl Demo {
                 let run: Run =
                     serde_json::from_slice(&bytes).context("invalid workflow checkpoint")?;
                 ensure!(
-                    run.run_id == run_id,
+                    run.run_id == run_id
+                        && run.version == extension_version()
+                        && run.repo == self.repo
+                        && run.project.as_deref().unwrap_or("default") == self.project
+                        && run.worker.as_deref().unwrap_or("default") == self.worker,
                     "workflow checkpoint belongs to a different run"
                 );
                 Ok(run)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let base_commit = seed_fixture(&self.directory.join("repo"))?;
+                let base_commit = self.base_commit()?;
                 let run = Run {
+                    version: extension_version(),
+                    repo: self.repo.clone(),
+                    project: Some(self.project.clone()),
+                    worker: Some(self.worker.clone()),
+                    result_a: None,
+                    result_b: None,
                     run_id: run_id.to_owned(),
                     base_commit,
                     key_a: format!("cli-rsi/{run_id}/a"),
@@ -208,7 +277,7 @@ impl Demo {
         parent: Option<&Evaluation>,
     ) -> Result<TaskStatus> {
         let mut spec = json!({
-            "idempotency_key": key, "goal": goal, "repo": self.directory.join("repo"),
+            "idempotency_key": key, "goal": goal, "repo": self.repo_path(),
             "base_commit": run.base_commit,
             "input_changeset": parent.map(|evaluation| &evaluation.change_set),
             "evaluation": parent.map(|evaluation| &evaluation.report_id),
@@ -239,13 +308,73 @@ impl Demo {
             }
             Err(error) => return Err(error).context("read saved task spec"),
         }
-        run_json(
-            self.command()
-                .args(["task", "run", "--socket"])
-                .arg(&self.socket)
-                .arg("--spec")
-                .arg(path),
-        )
+        self.submit_path(&path, &self.worker)
+    }
+
+    fn repo_path(&self) -> PathBuf {
+        self.repo
+            .clone()
+            .unwrap_or_else(|| self.directory.join("repo"))
+    }
+
+    fn base_commit(&self) -> Result<String> {
+        if let Some(repo) = &self.repo {
+            let bytes = output(Command::new("git").arg("-C").arg(repo).args([
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ]))?;
+            Ok(String::from_utf8(bytes)?.trim().to_owned())
+        } else {
+            seed_fixture(&self.repo_path())
+        }
+    }
+
+    fn submit_path(&self, path: &Path, worker: &str) -> Result<TaskStatus> {
+        let mut command = self.command();
+        if let Some(config) = &self.config {
+            command
+                .args(["task", "submit", "--config"])
+                .arg(config)
+                .args(["--project", &self.project]);
+        } else {
+            command.args(["task", "run", "--socket"]).arg(
+                self.socket
+                    .as_deref()
+                    .context("missing App Server socket")?,
+            );
+        }
+        run_json(command.args(["--worker", worker, "--spec"]).arg(path))
+    }
+
+    fn status(&self, id: &str) -> Result<TaskStatus> {
+        run_json(self.command().args(["task", "status", id]))
+    }
+
+    fn wait(&self, mut task: TaskStatus) -> Result<TaskStatus> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while self.config.is_some()
+            && matches!(task.status.as_str(), "queued" | "assigned" | "running")
+            && task.attention.is_empty()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(250));
+            task = self.status(&task.task_id)?;
+        }
+        Ok(task)
+    }
+
+    fn report_pending(&self, run: &Run, task: &TaskStatus) -> Result<bool> {
+        if self.config.is_some()
+            && matches!(task.status.as_str(), "queued" | "assigned" | "running")
+        {
+            println!(
+                "{}",
+                json!({"run_id":run.run_id,"status":"pending","task":task})
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
