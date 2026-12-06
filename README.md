@@ -160,6 +160,42 @@ target/debug/agent-cluster --state "$cluster_demo_dir/state" task steer TASK_ID 
 
 回收前停止外部编辑，确认任务已经结算。Runtime 将当前目录与已登记 ChangeSet 核对，只有匹配才会移除受管 worktree。任务、原轮次和已登记产物仍可查询，ChangeSet 可继续作为下游输入。
 
+### 交接真实仓库中的代码改动
+
+使用驻留 Runtime。给项目下的 Writer 增加 `writer = true` 和 `writer_paths = ["src", "tests"]`。路径按目录组件匹配，任务的 `write_paths` 列出本次允许修改的文件。例如在原有 Task Spec 上增加：
+
+```json
+{
+  "mode": "repo_change",
+  "writer": true,
+  "write_paths": ["src/output.rs", "tests/output.rs"],
+  "context_paths": ["src/lib.rs"]
+}
+```
+
+两类路径各最多 32 项，使用 Git 仓库相对路径。上下文总量上限为 64 KiB，补丁上限为 1 MiB。Writer 在专属 worktree 内通过 `apply_patch` 修改普通文本文件。沙箱约束可写目录，文件清单用于审批和结算。清单外修改会保留现场，并在任务中标明阻塞原因。
+
+完成后，`task artifacts` 返回 `change_set` 补丁及 `change_set_manifest` 清单。审查任务用 `"mode": "repo_review"`，通过 `input_changeset` 指向补丁 ID，完成后登记与该版本绑定的 `review`。修复任务用 `repo_change`，同时传入相同的 `input_changeset`、`review` 产物 ID 和本轮允许的文件。修复从已物化的上游版本开始，输出对原始 Git 基线的累计补丁。
+
+### 停派与接入验收
+
+按项目暂停已经登记的 Worker 时，在途任务继续受控运行。解除暂停后，调度器继续检查容量和其他占用条件。
+
+```sh
+agent-cluster --state "$cluster_demo_dir/state" worker pause writer --project demo --reason '核对任务范围'
+agent-cluster --state "$cluster_demo_dir/state" worker resume writer --project demo --reason '范围已确认'
+```
+
+接入者可用 `cargo install --path . --locked` 安装 CLI，然后运行预检。命令返回 JSON，检查失败时也会保留对应检查项和原因。
+
+```sh
+agent-cluster --state "$cluster_demo_dir/state" runtime check --config runtime.toml --project demo
+scripts/acceptance.sh
+scripts/acceptance.sh --live
+```
+
+默认验收运行格式、Clippy 和模拟协议测试。真实模式需要已登录的 Codex CLI，会启动属于验收的独立 App Server 和 Runtime，在临时目录中运行并输出验收报告路径。报告包含预检、版本、Task、Turn、Artifact ID，以及沙箱和离线审批的观测结果。审批矩阵仍有待核实时，报告的 `release_ready` 为 `false`。
+
 ## Rust 代码结构
 
 ```text

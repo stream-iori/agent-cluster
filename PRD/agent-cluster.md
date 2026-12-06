@@ -247,7 +247,7 @@ CLI 基线 + 提示词版本 + 样例
 
 - 三条用户路径通过端到端走查。单任务可交付成果，CLI 参考扩展可在另一位接入者的项目中运行，并行流程经过部分失败和调用程序重启后可接续。
 - 正式部署用实际 App Server 验证 Runtime 重启续跑和各写任务的有效权限。阻塞式人工输入需验证所用模式确实等待，以及用户答复回到原轮次。需要先选再做时，另验收「产出选项 → 用户答复 → 后续任务」路径。
-- 验收结果保存可核对的 Task、轮次与产物标识以及必要的状态证据。真实部署验收仍待执行，见[协议基线](../design/08-codex-app-server-contract.md)及[Runtime 验收](../design/06-runtime-architecture.md#acceptance)。
+- 验收结果保存可核对的 Task、轮次与产物标识以及必要的状态证据。受控环境已记录三条路径及协议探针的实测结果。发布前在目标部署按同一验收命令复验。[协议基线](../design/08-codex-app-server-contract.md)及[Runtime 验收](../design/06-runtime-architecture.md#acceptance)。
 
 <a id="open-decisions"></a>
 
