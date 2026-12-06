@@ -12,8 +12,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 
 if [ "${1:-}" = "--live" ]; then
-  build_dir="$PWD/target/acceptance"
-  cargo build --locked --target-dir "$build_dir" --bins --examples
-  AGENT_CLUSTER_RSI="$build_dir/debug/examples/cli_rsi" \
-    cargo test --locked --target-dir "$build_dir" --test acceptance -- --ignored --nocapture
+  cargo build --locked --bins --examples
+  cargo test --locked --test acceptance -- --ignored --nocapture
 fi

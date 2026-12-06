@@ -317,8 +317,13 @@ repositories=[{}]
         "source checkout changed"
     );
 
-    let rsi =
-        std::env::var_os("AGENT_CLUSTER_RSI").context("run with scripts/acceptance.sh --live")?;
+    let rsi = std::env::var_os("AGENT_CLUSTER_RSI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(BIN).with_file_name("examples").join("cli_rsi"));
+    ensure!(
+        rsi.is_file(),
+        "build the RSI example with `just build` first"
+    );
     let rsi: Value = serde_json::from_slice(&output(Command::new(rsi).args([
         "--runtime",
         BIN,

@@ -190,11 +190,25 @@ agent-cluster --state "$cluster_demo_dir/state" worker resume writer --project d
 
 ```sh
 agent-cluster --state "$cluster_demo_dir/state" runtime check --config runtime.toml --project demo
-scripts/acceptance.sh
-scripts/acceptance.sh --live
+just verify
+just verify-live
 ```
 
 默认验收运行格式、Clippy 和模拟协议测试。真实模式需要已登录的 Codex CLI，会启动属于验收的独立 App Server 和 Runtime，在临时目录中运行并输出验收报告路径。报告包含预检、版本、Task、Turn、Artifact ID，以及沙箱和离线审批的观测结果。审批矩阵仍有待核实时，报告的 `release_ready` 为 `false`。
+
+## 日常开发
+
+安装 `just` 后，在仓库根目录运行 `just` 查看可用命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `just build` | 构建 CLI 和示例 |
+| `just check` | 快速检查所有构建目标 |
+| `just fmt` | 格式化 Rust 代码 |
+| `just lint` | 运行 Clippy，警告视为错误 |
+| `just test` | 运行默认测试 |
+| `just verify` | 检查格式、运行 Clippy 和默认测试 |
+| `just verify-live` | 完成默认验收后运行真实 Codex App Server 测试 |
 
 ## Rust 代码结构
 
