@@ -1,5 +1,8 @@
 mod capacity;
+mod check;
+pub(crate) use check::run as check;
 mod recovery;
+mod repository;
 mod supervisor;
 
 pub(crate) use supervisor::serve;
@@ -31,6 +34,10 @@ pub async fn run(
     worker: &str,
     turn_timeout: Duration,
 ) -> Result<TaskStatus> {
+    ensure!(
+        spec.mode.legacy(),
+        "repository modes use task submit with an authorized project"
+    );
     let spec_json = serde_json::to_string(spec)?;
     let spec_hash = sha256(spec_json.as_bytes());
     if let Some(task) = store.by_submission("default", &spec.idempotency_key)? {
@@ -88,7 +95,7 @@ async fn execute(
     turn_timeout: Duration,
     connected: Option<Codex>,
 ) -> Result<()> {
-    let (workspace, before, prompt) = match prepare(store, task_id, spec) {
+    let (workspace, baseline, prompt) = match prepare(store, task_id, spec) {
         Ok(prepared) => prepared,
         Err(error) => return store.fail(task_id, &format!("Preparation failed: {error:#}"), None),
     };
@@ -112,7 +119,8 @@ async fn execute(
         namespace: namespace.to_owned(),
         codex_home,
         workspace: workspace.path.clone(),
-        before,
+        before: baseline.legacy,
+        repo_before: baseline.repository,
         writer: spec.writer,
         interactive: spec.interactive,
     };
@@ -186,24 +194,17 @@ async fn execute(
             );
         }
     };
-    settle_terminal(
-        store,
-        task_id,
-        &workspace,
-        recovery.before,
-        recovery.writer,
-        completed,
-    )
+    settle_terminal(store, task_id, &workspace, &recovery, completed)
 }
 
 fn settle_terminal(
     store: &mut Store,
     task_id: &str,
     workspace: &Workspace,
-    before: FileEdits,
-    writer: bool,
+    recovery: &RecoveryContext,
     completed: CompletedTurn,
 ) -> Result<()> {
+    let writer = recovery.writer;
     if writer && !completed.writer_quiet {
         return store.mark_recovery_observation(
             task_id,
@@ -222,7 +223,25 @@ fn settle_terminal(
         return store.fail(task_id, &reason, Some(&completed.status));
     }
 
-    if store.stored_spec(task_id)?.choices {
+    let spec = store.stored_spec(task_id)?;
+    if !spec.mode.legacy() {
+        return repository::settle(
+            store,
+            task_id,
+            workspace,
+            recovery
+                .repo_before
+                .as_ref()
+                .context("missing repository baseline")?,
+            &spec,
+            completed,
+        );
+    }
+    let before = recovery
+        .before
+        .clone()
+        .context("missing legacy workspace baseline")?;
+    if spec.choices {
         let unchanged = workspace.read_files().is_ok_and(|files| files == before);
         if !unchanged {
             return store.hold(task_id, "workspace_changed", "The choices worktree changed");
@@ -292,11 +311,12 @@ fn settle_terminal(
     finish(store, task_id, workspace, &settlement)
 }
 
-fn prepare(
-    store: &Store,
-    task_id: &str,
-    spec: &TaskSpec,
-) -> Result<(Workspace, FileEdits, String)> {
+struct Baseline {
+    legacy: Option<FileEdits>,
+    repository: Option<crate::workspace::RepoSnapshot>,
+}
+
+fn prepare(store: &Store, task_id: &str, spec: &TaskSpec) -> Result<(Workspace, Baseline, String)> {
     let repo = repository_root(&spec.repo)?;
     let project = store.task(task_id)?.view.project_id;
     store.validate_task_inputs(&project, spec, &repo)?;
@@ -321,7 +341,20 @@ fn prepare(
         &repo,
         &spec.base_commit,
         patch.as_deref(),
+        spec.mode.legacy(),
     )?;
+    if !spec.mode.legacy() {
+        let before = workspace.repo_snapshot()?;
+        let prompt = repository::prompt(store, spec, &workspace, &before)?;
+        return Ok((
+            workspace,
+            Baseline {
+                legacy: None,
+                repository: Some(before),
+            },
+            prompt,
+        ));
+    }
     let before = workspace.read_files()?;
     let input = json!({"goal": spec.goal, "scope": spec.scope, "files": before, "evaluation": evaluation,"selected_choice":selected_choice});
     let prompt = format!(
@@ -348,7 +381,14 @@ fn prepare(
     } else {
         prompt
     };
-    Ok((workspace, before, prompt))
+    Ok((
+        workspace,
+        Baseline {
+            legacy: Some(before),
+            repository: None,
+        },
+        prompt,
+    ))
 }
 
 fn output_edits(output: Option<&str>, before: &FileEdits) -> Result<FileEdits> {
@@ -431,7 +471,12 @@ pub(crate) fn abandon_preparation(store: &Store, id: &str) -> Result<TaskStatus>
         "preparation cannot be proven finished"
     );
     let repo = task.repo.context("missing task repository")?;
-    Workspace::existing(store.root(), id, repo, &task.base_commit).read_files()?;
+    let workspace = Workspace::existing(store.root(), id, repo, &task.base_commit);
+    if store.stored_spec(id)?.mode.legacy() {
+        workspace.read_files()?;
+    } else {
+        workspace.repo_snapshot()?;
+    }
     store.abandon_preparation(id)?;
     store.status(id)
 }

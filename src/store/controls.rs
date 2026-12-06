@@ -188,3 +188,61 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    pub fn record_repo_capture(&self, id: &str, digest: &str) -> Result<bool> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO repo_captures VALUES(?1,?2)",
+            params![id, digest],
+        )?;
+        let saved: String = self.db.query_row(
+            "SELECT sha256 FROM repo_captures WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(saved == digest)
+    }
+
+    pub fn worker_intervention(
+        &mut self,
+        project: &str,
+        worker: &str,
+        paused: bool,
+        reason: &str,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            super::valid_id(project) && super::valid_id(worker),
+            "invalid project or worker ID"
+        );
+        validate_text(reason, "reason")?;
+        let key = super::worker_key(project, worker);
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let registered: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workers WHERE id=?1)",
+            [&key],
+            |r| r.get(0),
+        )?;
+        ensure!(registered, "worker is not registered in this project");
+        tx.execute("INSERT INTO worker_interventions(worker_id,paused,reason,recorded_at_ms) VALUES (?1,?2,?3,?4)",
+            params![key,paused,reason,super::tasks::now_ms()])?;
+        tx.commit()?;
+        Ok(
+            serde_json::json!({"project_id":project,"worker_id":worker,"paused":paused,"reason":reason}),
+        )
+    }
+
+    pub(super) fn worker_pause_reason(&self, key: &str) -> Result<Option<String>> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='worker_interventions')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        Ok(self.db.query_row("SELECT CASE WHEN paused THEN reason END FROM worker_interventions WHERE worker_id=?1 ORDER BY id DESC LIMIT 1",[key],|r|r.get(0))
+            .optional()?.flatten())
+    }
+}

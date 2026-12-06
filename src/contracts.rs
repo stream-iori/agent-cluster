@@ -7,12 +7,22 @@ use sha2::{Digest, Sha256};
 pub const HELP_FILE: &str = "help.txt";
 pub const PROMPT_FILE: &str = "prompt.md";
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_PATCH_BYTES: usize = 1024 * 1024;
+
 pub const MAX_EVALUATION_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskSpec {
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "TaskMode::legacy")]
+    pub mode: TaskMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub writer: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -28,6 +38,33 @@ pub struct TaskSpec {
     pub selected_choice: Option<SelectedChoice>,
     pub input_changeset: Option<String>,
     pub evaluation: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    #[default]
+    CliRsi,
+    RepoChange,
+    RepoReview,
+}
+impl TaskMode {
+    pub fn legacy(&self) -> bool {
+        *self == Self::CliRsi
+    }
+}
+
+pub fn validate_repo_path(path: &str) -> Result<()> {
+    ensure!(
+        path.len() <= 512
+            && !path.contains('\\')
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.eq_ignore_ascii_case(".git")),
+        "invalid repository-relative path {path:?}"
+    );
+    Ok(())
 }
 
 impl TaskSpec {
@@ -58,6 +95,40 @@ impl TaskSpec {
             !self.choices || !self.writer && !self.interactive,
             "choices mode is read-only and returns its answer as an artifact"
         );
+        ensure!(
+            self.write_paths.len() <= 32 && self.context_paths.len() <= 32,
+            "too many declared paths"
+        );
+        for paths in [&self.write_paths, &self.context_paths] {
+            let mut seen = std::collections::HashSet::new();
+            for path in paths {
+                validate_repo_path(path)?;
+                ensure!(seen.insert(path), "duplicate path {path}");
+            }
+        }
+        match self.mode {
+            TaskMode::CliRsi => ensure!(
+                self.write_paths.is_empty()
+                    && self.context_paths.is_empty()
+                    && self.review.is_none(),
+                "repository paths and review require a repository task mode"
+            ),
+            TaskMode::RepoChange => ensure!(
+                self.writer
+                    && !self.choices
+                    && !self.write_paths.is_empty()
+                    && (self.review.is_none() || self.input_changeset.is_some()),
+                "repo_change requires writer, write_paths and a ChangeSet for any review"
+            ),
+            TaskMode::RepoReview => ensure!(
+                !self.writer
+                    && !self.choices
+                    && self.write_paths.is_empty()
+                    && self.review.is_none()
+                    && self.input_changeset.is_some(),
+                "repo_review requires a read-only task and input_changeset"
+            ),
+        }
         Ok(())
     }
 }
@@ -107,7 +178,7 @@ impl Choices {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileEdits {
     pub help_text: String,

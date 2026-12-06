@@ -1,3 +1,6 @@
+mod repository;
+pub(crate) use repository::RepoSnapshot;
+
 use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -22,6 +25,7 @@ impl Workspace {
         repo: &Path,
         base_commit: &str,
         inherited_patch: Option<&[u8]>,
+        legacy: bool,
     ) -> Result<Self> {
         let repo = repository_root(repo)?;
         let commit = git(
@@ -61,11 +65,15 @@ impl Workspace {
             &["worktree", "add", "--detach", path, base_commit],
         )
         .context("create detached worktree")?;
-        workspace.read_files()?;
-        if let Some(patch) = inherited_patch {
+        if legacy {
+            workspace.read_files()?;
+        }
+        if let Some(patch) = inherited_patch.filter(|patch| !patch.is_empty()) {
             workspace.apply_inherited_patch(patch)?;
         }
-        workspace.read_files()?;
+        if legacy {
+            workspace.read_files()?;
+        }
         Ok(workspace)
     }
 
@@ -316,21 +324,26 @@ impl Workspace {
         }
     }
 
-    fn verify_capture(&self, patch: &[u8]) -> Result<()> {
+    fn verify_capture(&self, patch: &[u8], legacy: bool) -> Result<()> {
         ensure!(
             self.registered()? && self.path != self.repo,
             "directory is not the registered task worktree"
         );
-        self.check_changes()?;
+        let current = if legacy {
+            self.check_changes()?;
+            self.patch()?
+        } else {
+            self.repo_patch(&self.repo_snapshot()?)?
+        };
         ensure!(
-            self.patch()? == patch,
+            current == patch,
             "worktree no longer matches the registered ChangeSet"
         );
         Ok(())
     }
 
-    fn remove_captured(&self, patch: &[u8]) -> Result<()> {
-        self.verify_capture(patch)?;
+    fn remove_captured(&self, patch: &[u8], legacy: bool) -> Result<()> {
+        self.verify_capture(patch, legacy)?;
         git(
             &self.repo,
             &[
@@ -412,9 +425,10 @@ pub(crate) fn reclaim_task(
         .find(|a| a.kind == "change_set")
         .context("a verified ChangeSet is required for reclamation")?;
     let patch = store.read_artifact(&artifact.artifact_id)?;
-    workspace.verify_capture(&patch)?;
+    let legacy = store.stored_spec(id)?.mode.legacy();
+    workspace.verify_capture(&patch, legacy)?;
     store.request_reclaim(id)?;
-    workspace.remove_captured(&patch)?;
+    workspace.remove_captured(&patch, legacy)?;
     store.finish_reclaim(id)?;
     inspect_task(store, id)
 }

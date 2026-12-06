@@ -54,6 +54,8 @@ pub struct ProjectConfig {
 pub struct WorkerConfig {
     #[serde(default)]
     pub writer: bool,
+    #[serde(default)]
+    pub writer_paths: Vec<String>,
 }
 
 impl Config {
@@ -86,6 +88,11 @@ impl Config {
                 project.workers.keys().all(|worker| valid_id(worker)),
                 "invalid worker ID in project {id}"
             );
+            for worker in project.workers.values() {
+                for path in &worker.writer_paths {
+                    crate::contracts::validate_repo_path(path)?;
+                }
+            }
             for repo in &mut project.repositories {
                 ensure!(
                     repo.is_absolute(),
@@ -115,6 +122,15 @@ impl Config {
             !spec.writer || worker_policy.writer,
             "worker is not authorized for Writer tasks"
         );
+        for path in &spec.write_paths {
+            ensure!(
+                worker_policy
+                    .writer_paths
+                    .iter()
+                    .any(|root| std::path::Path::new(path).starts_with(root)),
+                "path {path:?} is outside the Worker write policy"
+            );
+        }
         Ok(())
     }
 }

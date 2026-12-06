@@ -170,19 +170,23 @@ impl Store {
             |row| row.get(0),
         )?;
         let spec: Value = serde_json::from_str(&spec)?;
-        let input_artifacts = [&spec["input_changeset"], &spec["evaluation"]]
-            .into_iter()
-            .filter_map(Value::as_str)
-            .map(|id| json!({"artifact_id":id}))
-            .chain(
-                spec["selected_choice"]["artifact_id"]
-                    .as_str()
-                    .map(|id| json!({"artifact_id":id})),
-            )
-            .collect::<Vec<_>>();
+        let input_artifacts = [
+            &spec["input_changeset"],
+            &spec["evaluation"],
+            &spec["review"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(|id| json!({"artifact_id":id}))
+        .chain(
+            spec["selected_choice"]["artifact_id"]
+                .as_str()
+                .map(|id| json!({"artifact_id":id})),
+        )
+        .collect::<Vec<_>>();
         let status = self.status(id)?;
         let result = json!({"task":status,"phase":task.phase,"repository":task.repo,
-            "base_commit":task.base_commit,"goal":spec["goal"],"scope":spec["scope"],
+            "base_commit":task.base_commit,"mode":spec["mode"].as_str().unwrap_or("cli_rsi"),"write_paths":spec["write_paths"],"goal":spec["goal"],"scope":spec["scope"],
             "input_artifacts":input_artifacts,"output_artifacts":self.artifacts(id)?,
             "steer_actions":self.steers(id)?,"input_requests":self.list_requests(id,false)?,"approvals":self.list_requests(id,true)?});
         snapshot.commit()?;

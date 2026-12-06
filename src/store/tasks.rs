@@ -55,7 +55,10 @@ pub(crate) struct RecoveryContext {
     pub namespace: String,
     pub codex_home: PathBuf,
     pub workspace: PathBuf,
-    pub before: FileEdits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<FileEdits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_before: Option<crate::workspace::RepoSnapshot>,
     #[serde(default)]
     pub writer: bool,
     #[serde(default)]
@@ -126,6 +129,12 @@ impl Store {
         if self.is_quarantined() && task.view.finished_at_ms.is_none() {
             task.view.attention.push("restore_quarantine".to_owned());
             return Ok(task.view);
+        }
+        if task.phase == "queued"
+            && let Some(reason) = self.worker_pause_reason(&task.view.runner_key())?
+        {
+            task.view.attention.push("worker_paused".into());
+            task.view.reason.get_or_insert(reason);
         }
         if task.view.finished_at_ms.is_some()
             || task.phase == "queued"
@@ -522,6 +531,10 @@ mod tests {
                 goal: "test".into(),
                 scope: None,
                 choices: false,
+                mode: Default::default(),
+                write_paths: Vec::new(),
+                context_paths: Vec::new(),
+                review: None,
                 selected_choice: None,
                 repo: "/tmp".into(),
                 base_commit: "1".repeat(40),

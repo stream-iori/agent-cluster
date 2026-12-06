@@ -47,7 +47,39 @@ impl Store {
                 "evaluation must belong to the task that produced the input ChangeSet"
             );
         }
+        if let Some(id) = &spec.review {
+            let review = self.artifact(id)?;
+            ensure!(
+                review.kind == "review"
+                    && self.task(&review.task_id)?.view.status == "completed"
+                    && self.task(&review.task_id)?.view.project_id == project
+                    && self.stored_spec(&review.task_id)?.input_changeset.as_ref()
+                        == Some(&patch.artifact_id),
+                "review must refer to the same completed ChangeSet"
+            );
+        }
         Ok(())
+    }
+
+    pub fn complete_repository(&mut self, task: &str, bodies: &[(&str, &[u8])]) -> Result<bool> {
+        let artifacts = bodies
+            .iter()
+            .map(|(kind, bytes)| self.stage_artifact(task, kind, bytes))
+            .collect::<Result<Vec<_>>>()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE tasks SET phase='finished',status='completed',native_status='completed',
+            attention=NULL,reason=NULL,finished_at_ms=?2,updated_at_ms=?2 WHERE task_id=?1 AND phase='running'
+            AND NOT EXISTS(SELECT 1 FROM task_cancellations WHERE task_id=?1)",params![task,super::tasks::now_ms()])?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        for artifact in &artifacts {
+            index_artifact(&tx, artifact)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn selected_choice(
@@ -79,20 +111,7 @@ impl Store {
     }
 
     pub fn complete_choices(&mut self, task: &str, choices: &Choices) -> Result<bool> {
-        let artifact = self.stage_artifact(task, "choices", &serde_json::to_vec(choices)?)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let count=tx.execute("UPDATE tasks SET phase='finished',status='completed',native_status='completed',
-           attention=NULL,reason=NULL,finished_at_ms=?2,updated_at_ms=?2 WHERE task_id=?1 AND phase='running'
-           AND NOT EXISTS(SELECT 1 FROM task_cancellations WHERE task_id=?1)",
-           params![task,super::tasks::now_ms()])?;
-        if count == 0 {
-            return Ok(false);
-        }
-        index_artifact(&tx, &artifact)?;
-        tx.commit()?;
-        Ok(true)
+        self.complete_repository(task, &[("choices", &serde_json::to_vec(choices)?)])
     }
 
     pub fn register_evaluation(&mut self, task_id: &str, body: &[u8]) -> Result<Artifact> {

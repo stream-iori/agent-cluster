@@ -18,6 +18,7 @@ const FOLLOW_UP_HELP: &str = "First change.\nFollow-up example.\n";
 
 #[derive(Clone, Copy)]
 enum Reply {
+    RepoOutOfScope,
     ApprovalDisconnect(bool),
     ThreadCreationLost,
     Choices,
@@ -303,6 +304,23 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
     if matches!(reply, Reply::ThreadCreationLost) {
         return;
     }
+    if matches!(reply, Reply::RepoOutOfScope) {
+        let cwd = thread["params"]["cwd"].as_str().unwrap();
+        send(&mut socket,json!({"id":thread["id"],"result":{"cwd":cwd,"thread":{"id":"scope-thread"},"approvalPolicy":"never",
+            "sandbox":{"type":"workspaceWrite","networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true,"writableRoots":[cwd]}}})).await;
+        let request = receive(&mut socket, "turn/start").await;
+        fs::write(
+            Path::new(cwd).join("unexpected.rs"),
+            "outside write list
+",
+        )
+        .unwrap();
+        send(&mut socket, turn_result(&request, "scope-turn")).await;
+        send(&mut socket,json!({"method":"item/completed","params":{"threadId":"scope-thread","turnId":"scope-turn",
+            "item":{"type":"fileChange","id":"touch","status":"completed"}}})).await;
+        send(&mut socket, terminal("scope-thread", "scope-turn")).await;
+        return;
+    }
     assert_eq!(thread["params"]["approvalPolicy"], "never");
     assert_eq!(thread["params"]["sandbox"], "read-only");
     let thread_id = format!("thread-{index}");
@@ -366,7 +384,9 @@ async fn serve_connection(mut socket: WebSocketStream<UnixStream>, index: usize,
         }
         Reply::Invalid => json!({"help_text": FIRST_HELP, "path": "../other"}),
         Reply::Disconnect => return,
-        Reply::ThreadCreationLost | Reply::ApprovalDisconnect(_) => unreachable!(),
+        Reply::ThreadCreationLost | Reply::ApprovalDisconnect(_) | Reply::RepoOutOfScope => {
+            unreachable!()
+        }
         Reply::ForeignCompletion => {
             send(&mut socket, turn_result(&request, &turn_id)).await;
             send(&mut socket, terminal(&thread_id, "some-other-turn")).await;
@@ -1448,4 +1468,248 @@ async fn check_approval_after_recovery(observed: bool) {
     );
     assert_eq!(json_output(recover.await.unwrap())["status"], "completed");
     resumed.await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_worker_stays_queued_while_another_worker_completes() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("paused.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[runtime]
+max_active_executions=2
+[app_server]
+socket_path={}
+history_namespace="pause"
+[projects.default]
+repositories=[{}]
+[projects.default.workers.default]
+[projects.default.workers.second]
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let configuration = config.to_str().unwrap();
+    let config_check = fixture
+        .cli(&[
+            "runtime",
+            "check",
+            "--config",
+            configuration,
+            "--project",
+            "default",
+        ])
+        .await;
+    assert!(!config_check.status.success());
+    let decoded: Value = serde_json::from_slice(&config_check.stdout).unwrap();
+    assert_eq!(decoded["ok"], false);
+    assert!(
+        decoded["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["code"] == "app_server" && x["status"] == "failed")
+    );
+    let a = fixture.root.join("a.json");
+    let b = fixture.root.join("b.json");
+    fs::write(&a, fixture.spec("a").to_string()).unwrap();
+    fs::write(&b, fixture.spec("b").to_string()).unwrap();
+    let a = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "submit",
+                "--config",
+                configuration,
+                "--spec",
+                a.to_str().unwrap(),
+            ])
+            .await,
+    );
+    let b = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "submit",
+                "--config",
+                configuration,
+                "--spec",
+                b.to_str().unwrap(),
+                "--worker",
+                "second",
+            ])
+            .await,
+    );
+    let aid = text(&a, "task_id");
+    let bid = text(&b, "task_id");
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["worker", "pause", "default", "--reason", "Review scope"])
+                .await
+        )["paused"],
+        true
+    );
+    let server = fixture.serve(vec![Reply::First, Reply::First]);
+    let mut service = fixture
+        .command()
+        .args(["runtime", "serve", "--config", configuration])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let status = json_output(fixture.cli(&["task", "status", bid]).await);
+        if status["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let paused = json_output(fixture.cli(&["task", "status", aid]).await);
+    assert_eq!(paused["status"], "queued");
+    assert_eq!(paused["attention"], json!(["worker_paused"]));
+    assert_eq!(paused["reason"], "Review scope");
+    assert_eq!(
+        json_output(
+            fixture
+                .cli(&["worker", "resume", "default", "--reason", "Scope accepted"])
+                .await
+        )["paused"],
+        false
+    );
+    server.await.unwrap();
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        if json_output(fixture.cli(&["task", "status", aid]).await)["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    service.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn repository_writer_checks_scope_before_dispatch_and_before_capture() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("scope.toml");
+    fs::write(
+        &conf,
+        format!(
+            r#"
+[runtime]
+max_active_executions=1
+[app_server]
+socket_path={}
+history_namespace="scope"
+[projects.default]
+repositories=[{}]
+[projects.default.workers.default]
+writer=true
+writer_paths=["tracked.rs"]
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let file = fixture.root.join("scope.json");
+    let mut spec = fixture.spec("scope");
+    spec["mode"] = json!("repo_change");
+    spec["writer"] = json!(true);
+    spec["write_paths"] = json!(["not-authorized.rs"]);
+    fs::write(&file, spec.to_string()).unwrap();
+    let args = [
+        "task",
+        "submit",
+        "--config",
+        conf.to_str().unwrap(),
+        "--spec",
+        file.to_str().unwrap(),
+    ];
+    assert!(!fixture.cli(&args).await.status.success());
+    spec["write_paths"] = json!(["tracked.rs"]);
+    fs::write(&file, spec.to_string()).unwrap();
+    let task = json_output(fixture.cli(&args).await);
+    let id = text(&task, "task_id");
+    let server = fixture.serve(vec![Reply::RepoOutOfScope]);
+    let mut runtime = fixture
+        .command()
+        .args(["runtime", "serve", "--config", conf.to_str().unwrap()])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    server.await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let status = json_output(fixture.cli(&["task", "status", id]).await);
+        if status["attention"] == json!(["workspace_changed"]) {
+            assert!(status["reason"].as_str().unwrap().contains("unexpected.rs"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        json_output(fixture.cli(&["task", "artifacts", id]).await),
+        json!([])
+    );
+    assert!(fixture.worktree(id).join("unexpected.rs").exists());
+    assert!(!fixture.repo.join("unexpected.rs").exists());
+    runtime.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn upgrading_artifact_catalog_preserves_existing_steer_references() {
+    let fixture = Fixture::new();
+    let server = fixture.serve(vec![Reply::First]);
+    let task = json_output(fixture.run(&fixture.spec("old-catalog")).await);
+    server.await.unwrap();
+    let id = text(&task, "task_id");
+    let old = json_output(fixture.cli(&["task", "artifacts", id]).await);
+    let artifact = artifact_id(&old, "help_text");
+    let db = rusqlite::Connection::open(fixture.state.join("runtime.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF;
+        CREATE TABLE previous_artifacts(
+          artifact_id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(task_id),
+          kind TEXT CHECK(kind IN ('change_set','help_text','prompt_text','evaluation','choices','steer_input')),
+          sha256 TEXT,size_bytes INTEGER);
+        INSERT INTO previous_artifacts SELECT * FROM artifacts;
+        DROP TABLE artifacts;
+        ALTER TABLE previous_artifacts RENAME TO artifacts;").unwrap();
+    db.execute(
+        "INSERT INTO steer_actions VALUES ('old-steer',?1,'old-key','turn-0',?2,'acknowledged')",
+        [id, artifact],
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .cli(&["worker", "register", "upgrade-probe"])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT artifact_id FROM steer_actions WHERE action_id='old-steer'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        artifact
+    );
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert_eq!(
+        fixture.cli(&["artifact", "read", artifact]).await.stdout,
+        FIRST_HELP.as_bytes()
+    );
 }

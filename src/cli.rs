@@ -91,6 +91,12 @@ enum WorkspaceCommand {
 
 #[derive(Subcommand)]
 enum RuntimeCommand {
+    Check {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
     Status {
         #[arg(long)]
         config: PathBuf,
@@ -117,7 +123,23 @@ enum RuntimeCommand {
 
 #[derive(Subcommand)]
 enum WorkerCommand {
-    Register { worker_id: String },
+    Pause {
+        worker_id: String,
+        #[arg(long, default_value = "default")]
+        project: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Resume {
+        worker_id: String,
+        #[arg(long, default_value = "default")]
+        project: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Register {
+        worker_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -239,6 +261,15 @@ enum RegistrationKind {
 pub(crate) async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Runtime {
+            command: RuntimeCommand::Check { config, project },
+        } => {
+            let report = runtime::check(&cli.state, &config, &project).await;
+            print_json(&report)?;
+            ensure!(report["ok"] == true, "Runtime preflight failed");
+            Ok(())
+        }
+
         Command::Workspace {
             command: WorkspaceCommand::Inspect { task },
         } => print_json(&crate::workspace::inspect_task(
@@ -435,6 +466,28 @@ pub(crate) async fn run() -> Result<()> {
                 print_json(&Store::open_read_only(&cli.state)?.artifacts(&task_id)?)
             }
         },
+        Command::Worker {
+            command:
+                WorkerCommand::Pause {
+                    worker_id,
+                    project,
+                    reason,
+                },
+        } => print_json(
+            &Store::open_existing(&cli.state)?
+                .worker_intervention(&project, &worker_id, true, &reason)?,
+        ),
+        Command::Worker {
+            command:
+                WorkerCommand::Resume {
+                    worker_id,
+                    project,
+                    reason,
+                },
+        } => print_json(
+            &Store::open_existing(&cli.state)?
+                .worker_intervention(&project, &worker_id, false, &reason)?,
+        ),
         Command::Worker {
             command: WorkerCommand::Register { worker_id },
         } => {

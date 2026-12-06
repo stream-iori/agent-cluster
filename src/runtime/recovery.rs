@@ -233,14 +233,7 @@ async fn reattach(
                     "Reported terminal status conflicts with the recorded completion",
                 );
             }
-            settle_terminal(
-                store,
-                task_id,
-                &workspace,
-                saved.before,
-                saved.writer,
-                completed,
-            )
+            settle_terminal(store, task_id, &workspace, &saved, completed)
         }
         Ok(Err(error)) if error.downcast_ref::<PendingRequest>().is_some() => {
             store.hold(task_id, "waiting_user_decision", &format!("{error:#}"))

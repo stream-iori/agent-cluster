@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS runtime_backend (namespace TEXT PRIMARY KEY, codex_ho
 CREATE TABLE IF NOT EXISTS artifacts (
     artifact_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(task_id),
-    kind TEXT NOT NULL CHECK (kind IN ('change_set', 'help_text', 'prompt_text', 'evaluation', 'choices', 'steer_input')),
+    kind TEXT NOT NULL CHECK (kind IN ('change_set', 'help_text', 'prompt_text', 'evaluation', 'choices', 'steer_input', 'change_set_manifest', 'review')),
     sha256 TEXT NOT NULL,
     size_bytes INTEGER NOT NULL
 );
@@ -65,3 +65,17 @@ CREATE TABLE IF NOT EXISTS workspace_reclaims (
     requested_at_ms INTEGER NOT NULL,
     removed_at_ms INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS repo_captures (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+    sha256 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_interventions (
+    id INTEGER PRIMARY KEY,
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    paused INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS worker_intervention_latest ON worker_interventions(worker_id,id DESC);

@@ -14,6 +14,8 @@ use self::rpc::RpcConnection;
 pub struct Codex {
     rpc: RpcConnection,
     pub codex_home: Option<PathBuf>,
+    pub user_agent: Option<String>,
+    pub platform_os: Option<String>,
 }
 
 pub struct Thread {
@@ -50,6 +52,8 @@ impl Codex {
             .await?;
         Ok(Self {
             rpc,
+            user_agent: identity["userAgent"].as_str().map(str::to_owned),
+            platform_os: identity["platformOs"].as_str().map(str::to_owned),
             codex_home: identity
                 .get("codexHome")
                 .and_then(Value::as_str)
@@ -107,6 +111,10 @@ impl Codex {
             "approvalPolicy":approval_policy(writer,interactive),"sandboxPolicy":sandbox,"clientUserMessageId":message_id});
         if !writer {
             params["outputSchema"] = json!({"type":"object","properties":{"help_text":{"type":"string"},"prompt_text":{"type":"string"}},"required":["help_text","prompt_text"],"additionalProperties":false});
+            if spec.mode == crate::contracts::TaskMode::RepoReview {
+                params["outputSchema"] = json!({"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"string"}}},
+                    "required":["summary","findings"],"additionalProperties":false});
+            }
             if spec.choices {
                 params["outputSchema"] = json!({"type":"object","properties":{
                     "question":{"type":"string"},"options":{"type":"array","items":{"type":"object",
@@ -243,19 +251,36 @@ impl Codex {
                                 .recovery_context(task_id)?
                                 .context("missing task workspace")?;
                             let workspace = saved.workspace;
+                            let spec = store.stored_spec(task_id)?;
                             let allowed = saved.writer
                                 && item["changes"].as_array().is_some_and(|changes| {
                                     !changes.is_empty()
                                         && changes.iter().all(|change| {
-                                            change["kind"]["type"] == "update"
+                                            let kind = change["kind"]["type"].as_str();
+                                            let shape = if spec.mode.legacy() {
+                                                kind == Some("update")
+                                            } else {
+                                                matches!(kind, Some("add" | "update" | "delete"))
+                                            };
+                                            shape
                                                 && change["kind"]["move_path"].is_null()
                                                 && change["kind"]["movePath"].is_null()
                                                 && change["path"].as_str().is_some_and(|path| {
-                                                    ["help.txt", "prompt.md"].iter().any(|name| {
-                                                        path == *name
-                                                            || Path::new(path)
-                                                                == workspace.join(name)
-                                                    })
+                                                    let path = Path::new(path);
+                                                    let path = path
+                                                        .strip_prefix(&workspace)
+                                                        .unwrap_or(path);
+                                                    if spec.mode.legacy() {
+                                                        [
+                                                            Path::new("help.txt"),
+                                                            Path::new("prompt.md"),
+                                                        ]
+                                                        .contains(&path)
+                                                    } else {
+                                                        spec.write_paths
+                                                            .iter()
+                                                            .any(|entry| path == Path::new(entry))
+                                                    }
                                                 })
                                         })
                                 });

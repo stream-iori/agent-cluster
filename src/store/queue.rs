@@ -45,10 +45,11 @@ impl Store {
     pub fn candidates(&self) -> Result<Vec<Candidate>> {
         let mut query = self.db.prepare(
             "SELECT t.task_id,t.worker_id,t.phase='queued' FROM tasks t WHERE t.finished_at_ms IS NULL
-             AND (t.phase <> 'queued' OR NOT EXISTS (
+             AND (t.phase <> 'queued' OR (NOT COALESCE((SELECT paused FROM worker_interventions WHERE worker_id=t.worker_id ORDER BY id DESC LIMIT 1),0)
+             AND NOT EXISTS (
                  SELECT 1 FROM tasks other WHERE other.worker_id=t.worker_id AND other.finished_at_ms IS NULL
                  AND (other.phase <> 'queued' OR other.rowid<t.rowid)
-             )) ORDER BY t.phase='queued', t.rowid")?;
+             ))) ORDER BY t.phase='queued', t.rowid")?;
         Ok(query
             .query_map([], |row| {
                 Ok(Candidate {
@@ -64,6 +65,7 @@ impl Store {
         Ok(self.db.execute(
             "UPDATE tasks SET phase='preparing',status='assigned',attention=NULL,reason=NULL,updated_at_ms=?2
             WHERE task_id=?1 AND phase='queued' AND NOT EXISTS (SELECT 1 FROM task_cancellations WHERE task_id=?1)
+            AND NOT COALESCE((SELECT paused FROM worker_interventions WHERE worker_id=tasks.worker_id ORDER BY id DESC LIMIT 1),0)
             AND (SELECT count(*) FROM tasks WHERE finished_at_ms IS NULL AND phase<>'queued') < ?3
             AND NOT EXISTS (SELECT 1 FROM tasks other WHERE other.worker_id=tasks.worker_id
              AND other.finished_at_ms IS NULL AND other.phase <> 'queued')",

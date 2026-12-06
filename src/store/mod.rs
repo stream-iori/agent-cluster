@@ -92,19 +92,28 @@ impl Store {
             ))?;
         }
         let needs_artifact_upgrade = tx.query_row(
-            "SELECT instr(sql, 'steer_input') = 0 FROM sqlite_master WHERE type='table' AND name='artifacts'",
+            "SELECT instr(sql, 'change_set_manifest') = 0 FROM sqlite_master WHERE type='table' AND name='artifacts'",
             [], |row| row.get::<_,bool>(0),
         ).optional()?.unwrap_or(false);
         if needs_artifact_upgrade {
-            tx.execute_batch("ALTER TABLE artifacts RENAME TO artifacts_upgrade;")?;
+            let definition = SCHEMA
+                .split_once("CREATE TABLE IF NOT EXISTS artifacts (")
+                .context("missing artifact schema")?
+                .1
+                .split_once("\n);")
+                .context("invalid artifact schema")?
+                .0;
+            tx.execute_batch(&format!(
+                "CREATE TABLE artifacts_upgrade ({definition});
+                INSERT INTO artifacts_upgrade SELECT * FROM artifacts;
+                DROP TABLE artifacts;
+                ALTER TABLE artifacts_upgrade RENAME TO artifacts;"
+            ))?;
         }
         tx.execute_batch(SCHEMA)?;
-        if needs_artifact_upgrade {
-            tx.execute_batch("INSERT INTO artifacts SELECT * FROM artifacts_upgrade; DROP TABLE artifacts_upgrade;
-                CREATE INDEX IF NOT EXISTS artifacts_by_task ON artifacts(task_id);")?;
-        }
         ensure!(
-            !migrating || !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            !(migrating || needs_artifact_upgrade)
+                || !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
             "invalid database references after migration"
         );
         tx.commit()?;
