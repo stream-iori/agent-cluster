@@ -7,7 +7,7 @@
 | 官方 App Server 文档 | 核对传输、握手、线程、轮次、审批和历史读取。 |
 | 本机 CLI `0.174.0` 导出的 schema | 核对所需请求与事件的结构。schema 表示该二进制的协议形状。 |
 | 运行验证 | 跨 Runtime 重启的轮次和工具续跑、离线审批、丢响应归属、停止写入及实际沙箱边界均待集成测试。 |
-| Runtime 策略 | 串行分配、占用、验收、未知请求的处理和回收由本项目定义。 |
+| Runtime 策略 | 串行分配、占用、自动结算、未知请求的处理和回收由本项目定义。 |
 
 ```sh
 codex --version
@@ -22,18 +22,23 @@ codex app-server generate-json-schema --out /tmp/agent-cluster-codex-schema
 
 App Server 由独立服务管理，Rust Runtime 只管理自己的连接。配置使用 Runtime 专用的本地 socket，部署边界限制其他写入客户端。[连接与初始化](https://learn.chatgpt.com/docs/app-server#initialization)
 
-## 3. 接口映射
+<a id="native-identity"></a>
+
+## 3. 原生身份与接口映射
+
+本地 Session 绑定 `(codex_namespace, thread.id)`。App Server 的 `thread.sessionId` 标识会话树根，派发与恢复使用 `thread.id`。本地 Turn 在所属 Session 内绑定 `turn.id`。RPC 响应用连接内请求 ID 匹配请求，随后按请求对应的 thread 核对返回的 `turn.id`。[Codex 线程接口](https://learn.chatgpt.com/docs/app-server#threads)
 
 | 用途 | Codex 接口 | 能证明的事实 |
 | --- | --- | --- |
-| 创建会话 | `thread/start` | 成功响应提供 thread 身份，随后可观察该 thread 的事件。 |
+| 创建会话 | `thread/start` | 用响应的 `thread.id` 绑定本地 Session，随后可观察所绑定 thread 的事件。 |
 | 只读对账 | `thread/read`、`thread/turns/list`、`thread/items/list` | 查已知线程的状态和持久历史。按部署实际支持的历史查询方式读取。 |
 | 恢复或重订阅 | `thread/resume` | 用原 thread ID 重新访问会话并接收事件。新生成由之后的输入触发。 |
-| 派发 | `turn/start` | 成功响应带原生 turn。本地必须检查 thread 归属和当前执行占用，避免把新任务输入发到已有活跃轮次。 |
+| 派发 | `turn/start` | 成功响应带原生 turn。核对返回轮次是否属于预期派发后，才把 `turn.id` 绑定本地 Turn。 |
 | 执行中补话 | `turn/steer` | 通过 `expectedTurnId` 校验当前轮次，补话仍属于这一轮。 |
 | 中断 | `turn/interrupt` | 响应确认请求已受理。用相同 thread/turn 的 `turn/completed` 及 `interrupted` 状态确认结束。 |
-| 输出与工具证据 | `turn/*`、`item/*`、`outputSchema` | 结构化结果或执行观察。关联完整证据后由 Runtime 进行业务验收。 |
-| 审批与输入 | 服务端审批请求、`item/tool/requestUserInput` | 有效待响应请求。Runtime 按当前请求和人的决定回传。 |
+| 输出与工具证据 | `turn/*`、`item/*`、`outputSchema` | 结构化结果或执行观察。Runtime 关联原生终态、受管写入停止证据和必要产物后结算 Task。 |
+| 操作审批 | 服务端审批请求 | 按工具动作和目标核对权限，向当前请求返回审批决定。 |
+| 用户选择或补充信息 | `item/tool/requestUserInput` | 按问题 ID 回答当前请求，同一 Turn 可有多次请求。 |
 | 写入权限 | 部署版的 sandbox 或权限配置 | 配置声明用于设定边界。用受控目录验证实际生效的读写限制，按具体工具动作和目标授权。 |
 | 停止观察 | `thread/unsubscribe` | 移除本连接订阅。历史保留，后端可按空闲策略卸载线程。 |
 
@@ -44,8 +49,9 @@ App Server 由独立服务管理，Rust Runtime 只管理自己的连接。配�
 ## 4. 关联、重连和停止证据
 
 - 本地记录原生 `threadId`、`turnId` 和必要的 item ID。超时、断线、历史有分页缺口时，保留未知和原占用。若 `thread/start` 响应丢失，仅凭名称、cwd 或时间无法确定归属。
+- `turn/start` 的输入可能加入已有活跃轮次。新派发前核对线程归属、执行占用和当前轮次。响应返回已知旧轮次或归属不明时记录冲突，冻结相关派发并对账。已有绑定继续有效。[Codex 活跃轮次输入](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md#turn-options)
 - 创建结果未知时，只有证明从未派发轮次且创建阶段副作用已结算或隔离，才可放弃本地准备。迟到的创建响应只补充证据，旧 Attempt 保持终态。[准备阶段的退出](04-lifecycles.md#abandon-preparation)
-- 重连时读取持久状态、对账并重订阅已验证的活跃线程。通知缺口用历史补齐，结果和结算按稳定 ID 幂等登记。断线前的增量与历史快照分别处理，避免把重放内容拼接两次。
+- 重连时读取持久状态、对账并重订阅已验证的活跃线程。响应、通知、历史回读通过已核实的身份关联同一条 Turn 绑定。断线前的增量与历史快照分别处理，避免重复拼接。已结算轮次仍可补存观察。
 - 在途轮次继续运行是独立 App Server 部署的验收条件。只读历史、重新订阅和模型在同一轮继续是三个可分别测试的事实。App Server 自身退出时，现有历史用于判断原执行，无法证明的部分保持未知。
 - 轮次结束后还要核对相关工具和 worktree 的写入静止。后台终端查询和终止接口在官方文档中标为实验能力。依部署的可验证证据或明确的人工核实来结算占用。
 - 分开核对已批准且执行中的工具、断线前已有审批和离线期间才产生的审批。官方文档记载部分命令审批在无合格连接时会被拒绝，具体处理以部署版本测试为准。重连仅回应仍有效的审批。[Codex 命令审批契约](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)
@@ -56,3 +62,19 @@ App Server 由独立服务管理，Rust Runtime 只管理自己的连接。配�
 ## 5. 契约测试
 
 优先验证握手、事件关联、审批往返、历史分页及响应丢失。真实集成测试须覆盖独立 App Server 上的双 Worker 并发，包含 Runtime 重启前后仍在执行的工具、断线期间完成的结果、待审批请求、取消和 App Server 自身退出。以 [Runtime 验收](06-runtime-architecture.md#acceptance) 为发布门槛。
+
+<a id="user-input"></a>
+
+## 6. 识别选择请求并回复
+
+**驱动按 JSON-RPC 消息类型和 `method` 识别待答请求，无需让 LLM 再判断每条输出。** 收到 `item/tool/requestUserInput` 服务端请求后，解析 `params.questions`，按原生 `threadId`、`turnId` 和 `itemId` 核对归属，记录当前连接和原请求 `id`。请求先于轮次绑定到达时，先保留观察，核实归属后才开放回复。普通 `agentMessage` 及其增量按输出流处理，即使文本中有问题或选项。
+
+回复是发给原服务端请求的 JSON-RPC response。使用原请求 `id`，以问题 ID 为键传答案。终端输入的选项编号先映射为该问题的选项值。假设原请求 `id` 为 `42`，问题 ID 为 `output_format`，选项为 `JSON`：
+
+```json
+{"id":42,"result":{"answers":{"output_format":{"answers":["JSON"]}}}}
+```
+
+执行中的输入回到同一 Turn。`turn/steer` 用于普通补话，`approval.respond` 用于工具和权限审批。`serverRequest/resolved` 表示该请求已关闭，也可能由轮次结束或中断触发。答案是否已发送、是否有后端采纳证据分别记录。[输入请求协议](https://learn.chatgpt.com/docs/app-server#toolrequestuserinput)
+
+以部署版 schema 和测试确认请求是否阻塞。官方测试覆盖 Plan 模式下的阻塞输入，也覆盖开启对应特性后的 Default 模式非阻塞输入。业务要求回答后才能开工，而所用模式无法保证原 Turn 等待时，可让首个 Task 按约定的 `outputSchema` 产出选项 Artifact。调用方取得用户答案后，提交引用该产物和答案的新 Task。[官方往返测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/request_user_input.rs)

@@ -1,4 +1,4 @@
-# 三种数据形态与 Append 动作模型
+# 数据存储与持久动作
 
 ## 1. 事实源与派生数据
 
@@ -22,8 +22,9 @@ flowchart LR
 | 形态 | 权威范围 | Runtime 的动作 |
 | --- | --- | --- |
 | config.toml | 期望配置、默认策略、安全上限 | 读取、验证、保存 digest，不自动编辑 |
-| SQLite | 当前业务状态、占用、决策、动作与观察 | 短事务更新状态，append 审计事实 |
-| Artifact files | prompt、结果、代码版本、输出等完整证据 | 不可变写入，校验后登记引用 |
+| SQLite | Task 状态、可搜索字段、执行时序、占用、动作、关键观察与 Artifact 引用 | 短事务更新状态并追加审计事实 |
+| Artifact Store | 版本化 prompt、输出文件、完整证据和可交接的代码快照 | 在受管目录中不可变写入，校验后登记引用 |
+| 工作区临时文件 | 草稿、缓存、构建中间物和可重建的临时日志 | 随工作区管理。任务需要保留的内容先登记为 Artifact |
 
 SQLite 的当前状态行和 outbox 调度字段可以更新；已记录的 Action intent、Observation、Domain Event 不覆盖，纠错追加新事实。JSON/JSONL 用于导出与审计，不成为第二个可写主状态。
 
@@ -85,10 +86,10 @@ Worker 一次一个 Task 是不变量，不提供可调到大于 1 的选项。W
 
 ```text
 projects, project_context_versions, workers, worker_assignments
-tasks, task_dependencies, attempts, turns, turn_dispatches
-agent_sessions, agent_approvals
-repositories, workspaces, workspace_accesses, changesets
-results, result_acceptance_records, artifacts, summary_versions
+tasks, task_dependencies, task_input_artifacts, attempts, turns, turn_dispatches
+agent_sessions, agent_approvals, input_requests
+repositories, workspaces, workspace_accesses
+artifacts, summary_versions
 human_decisions, human_interventions, execution_holds, cancel_requests
 actions, action_steps, action_observations, domain_events, outbox
 config_revisions, runtime_instances, reconcile_runs
@@ -96,7 +97,18 @@ config_revisions, runtime_instances, reconcile_runs
 
 关系记录不必都独立聚合。外键和事务验证 Project/Worker 归属；同一物理路径的冲突键不包含 Project ID。
 
-### 3.2 占用约束
+| 记录 | 供运行查询使用的字段 |
+| --- | --- |
+| `tasks` | Project、Task ID、目标、范围、状态、结算原因、`submitted_at`、`updated_at`、`finished_at`、合同及 Profile 快照引用 |
+| `task_input_artifacts` | 有序的不可变输入引用及用途 |
+| `worker_assignments` / `attempts` | Worker、分配与尝试时间、执行环境、状态、释放时间和证据引用 |
+| `turns` / `agent_sessions` | Session 与原生 ID、轮次开始与结束时间、结果和证据引用 |
+| `execution_holds` / `agent_approvals` / `input_requests` | 阻塞、审批及输入请求，保留归属、有效性、问题和回复 Action 引用 |
+| `artifacts` | Task 与来源执行定位、类型、版本、相对路径、内容 hash、大小和登记时间 |
+
+以 Project 和提交时间/Task ID 支持按游标读取。状态、Worker 筛选可按查询计划增加索引。关键字匹配使用本地 SQLite 中的 ID、目标和范围。耗时从起止时间派生，查询口径见[运行查询](09-runtime-queries.md)。
+
+### 3.2 占用与原生身份约束
 
 下列是以目标字段为前提的 SQLite 索引示意，不是完整 migration：
 
@@ -113,6 +125,12 @@ ON attempts(task_id) WHERE released_at IS NULL;
 CREATE UNIQUE INDEX one_turn_per_attempt
 ON turns(attempt_id) WHERE released_at IS NULL;
 
+CREATE UNIQUE INDEX attempt_session_pair
+ON attempts(attempt_id, session_id);
+
+CREATE UNIQUE INDEX one_local_turn_per_codex_turn
+ON turns(session_id, codex_turn_id) WHERE codex_turn_id IS NOT NULL;
+
 CREATE UNIQUE INDEX one_dispatch_per_turn
 ON turn_dispatches(turn_id) WHERE resolved_at IS NULL;
 
@@ -128,9 +146,15 @@ ON workspace_accesses(physical_path_key)
 WHERE released_at IS NULL AND mode = 'write';
 ```
 
-不按 running/unknown 等枚举圈定活跃范围，因此 delivery unknown、取消未确认、等待人、结果待验收不会漏出排他约束。
+不按 running/unknown 等枚举圈定活跃范围，因此 delivery unknown、取消未确认、等待人、待结算不会漏出排他约束。
 
-codex_namespace 是受管历史的作用域。pending_ref 时 codex_thread_id 可空。归档仍保留原生引用唯一性。会话占用由未释放的 Attempt 持有，事务校验原 Worker 和 Task 归属。
+`codex_namespace` 是受管历史的作用域。pending_ref 时 `codex_thread_id` 可空。会话占用由未释放的 Attempt 持有，事务校验原 Worker 和 Task 归属。
+
+`turns.attempt_id` 和 `turns.session_id` 均为非空，使用 `FOREIGN KEY (attempt_id, session_id) REFERENCES attempts(attempt_id, session_id)` 核对归属。数据库连接开启 SQLite 外键检查。`codex_turn_id` 绑定前可空。原生身份索引覆盖已释放的轮次及已归档的会话。
+
+首版创建 Turn 时，Transition Service 在同一事务中检查该 Attempt 尚无逻辑 Turn。安全重投沿用已有的 Turn 和 prompt。
+
+绑定在状态转换事务中处理。原配对再次到达时合并证据。原生 ID 已属其他 Turn，或本地 Turn 已绑定不同原生 ID 时，记录冲突和 Hold，保留原配对及占用。
 
 严格读写互斥仍需事务检查：在 BEGIN IMMEDIATE 短事务中查询该 path 的所有未释放访问，校验 reader/writer 兼容性后插入；上面的 writer 索引不能独自保证读写互斥。路径标准化、大小写/符号链接和 repository 身份必须先统一。外部进程不受该数据库约束。
 
@@ -163,25 +187,27 @@ state/
     ├── tasks/<task-id>/attempts/<attempt-id>/turns/<turn-id>/
     │   ├── prompt.md
     │   ├── responses/<capture-id>.md
-    │   └── results/<result-id>.json
+    │   └── outputs/<artifact-id>
     ├── changesets/<changeset-id>/manifest.json
     ├── reviews/<review-id>.json
     ├── codex-history/<capture-id>.json
     └── recovery/<capture-id>.json
 ```
 
-同一 Turn 可多次读取输出，每次用新的 capture ID；同一 Attempt 多轮结果不覆盖 result.json。快照记录原生 thread、turn、适用的 item ID、来源、时间范围和缺失情况。Codex 服务侧历史与 Runtime 备份的 SQLite 和 Artifact 分别维护，依赖的关键证据按来源存入 Artifact。可按 hash 去重，但逻辑版本与引用不能丢失。
+同一 Turn 可多次读取输出，新捕获使用不同 capture ID。同一捕获动作在恢复时沿用持久记录的 ID，以去重登记。快照记录原生 thread、turn、适用的 item ID、来源、时间范围和缺失情况。Codex 服务侧历史与 Runtime 备份的 SQLite 和 Artifact 分别维护，依赖的关键证据按来源存入 Artifact。可按 hash 去重，但逻辑版本与引用不能丢失。
 
 ### 4.2 写入与崩溃窗口
+
+Artifact Store 的生命周期独立于 worktree。需要跨 Task 使用或在工作区清理后查询的文件，须先捕获到受管存储并完成登记。
 
 1. 写临时文件并计算内容 hash，校验预期大小。
 2. fsync 文件，原子 rename 到新版本路径，再 fsync 目录。
 3. 在 SQLite 事务中登记 artifact 和依赖它的状态。
-4. 只有登记成功才推进依赖该证据的业务结论。
+4. 占用可安全释放且必要记录齐备时，Transition Service 在同一事务提交 Task 终态和占用释放。临时写入故障保持待结算，补存沿用原任务及捕获动作。
 
-rename 成功但事务没提交会留下孤立文件；启动扫描只列为 orphan candidate，不自动把它当成有效 Result，也不自动删除。只有来源、hash、关联 Action 可验证时才登记，否则交由人清理。
+rename 成功但事务没提交会留下孤立文件。启动扫描将文件列为待核对项。来源、hash 和关联 Action 可验证时可补登记，其余交由人清理。
 
-数据库引用文件缺失或 hash 错误时保存 artifact_unavailable Hold，阻止依赖动作，但不重写历史验收记录。恢复必须验证备份清单中的所有被引用文件。备份使用一致 SQLite snapshot 加该快照引用的不可变文件集合，不直接复制仍在写入的裸数据库文件。
+数据库引用文件缺失或 hash 错误时保存 artifact_unavailable Hold，阻止依赖动作。历史结算保留原记录。恢复必须验证备份清单中的所有被引用文件。备份使用一致 SQLite snapshot 加该快照引用的不可变文件集合，不直接复制仍在写入的裸数据库文件。
 
 <a id="restore-backup"></a>
 
@@ -237,11 +263,11 @@ stateDiagram-v2
 
 ## 6. Context 与 Summary
 
-Project/Worker 上下文来自配置快照、人工决策、Task 输入、Result 验收、Session 引用、资源观察和 Artifact hash。新 Session 的上下文顺序：
+Project/Worker 上下文来自配置快照、人工决策、Task 输入与执行结算、Session 引用、资源观察和 Artifact hash。新 Session 的上下文顺序：
 
 1. Project 当前有效目标与原则。
 2. Worker 角色与能力快照。
-3. 当前 Task 合同与输入 ChangeSet。
+3. 当前 Task 合同与输入 Artifact。
 4. 相关已确认事实及尚未解决的不确定性。
 5. 有来源、有覆盖范围的 Worker 摘要。
 6. 人显式选择的历史 Session 摘要。
@@ -250,17 +276,18 @@ Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、
 
 恢复摘要首先使用本地结构化事实和可读取证据；不得给正在恢复的 Agent 自动追加“请总结”prompt。若需要模型总结，必须是单独授权的摘要生成动作，不混入原 Task 或假装无副作用查询。
 
-## 7. 典型动作在三种数据形态中的变化
+## 7. 典型动作的持久记录
 
 | 动作 | SQLite | Artifact | 外部动作 |
 | --- | --- | --- | --- |
 | 加载配置 | digest、期望与有效状态、override | 版本化配置快照 | 无 |
-| 提交 Task | 任务、依赖、输入版本 | 合同与 Profile 快照 | 无 |
+| 提交 Task | Task、依赖、输入版本、提交时间和幂等回执 | 合同与 Profile 快照 | 无 |
 | 分配 Worker 和准备目录 | assignment、Attempt、目录占用 | 基线与输入版本 | 需要时物化 Git worktree |
 | 创建 thread | 创建意图、原生引用或未知 | 关联证据和配置快照 | `thread/start` |
 | 派发或补话 | Turn、dispatch 或独立补话 Action | prompt、补话、响应 | `turn/start` 或 `turn/steer` |
-| 结果捕获与验收 | Result、ChangeSet、版本化验收及占用结算 | 原生结果、测试证据、变更快照 | 读取历史或目录 |
+| 轮次结算 | 原生终态、Task 结论、原因、时间及占用释放 | 已登记的必要产物与证据 | 读取历史或目录 |
 | 等待审批与决定 | 待处理请求、Hold、人的决定 | 审批内容与依据 | 向仍有效的请求回复 |
+| 等待输入与回复 | 请求归属、问题、选项、有效性、回复 Action 及投递证据 | 不可变答案内容 | 回应当前连接上仍有效的原请求 |
 | 取消 | cancel request、冻结派发、分步证据和结算 | 最近输出与目录状态 | 需要时发 `turn/interrupt` |
 | 重连 | 原生 ID 对账、未结算记录和恢复决定 | 历史快照与恢复摘要 | 查历史，接回已核对的活跃线程 |
 | Session 归档与目录回收 | 本地归档，或授权、占用检查和删除动作 | 保留历史与最终目录状态 | 仅执行明确授权的回收 |
@@ -271,4 +298,4 @@ Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、
 
 Task/Project 完成不删数据；资源回收、Session 归档、Artifact 清理各为独立显式动作。审计记录默认保留；备份和归档不能破坏引用。敏感原生对话、transcript 和代码快照按私有运行数据处理，不提交仓库、不输出凭据。
 
-业务终态、执行占用结算、资源回收是三个事务阶段，不允许为了“清理干净”合成一个隐式流程。
+Task 终态和本次执行占用释放在同一结算事务中提交。资源回收独立授权并审计。
