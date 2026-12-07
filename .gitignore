@@ -1,6 +1,11 @@
+.DS_Store
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
 /target/
+
+# Local Runtime configuration and state
+/runtime.toml
+/state/
