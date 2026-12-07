@@ -1,69 +1,122 @@
-# Runtime 组件与恢复设计
+# Runtime 整体架构与恢复设计
 
-## 1. 进程与连接
+## 1. 整体架构
 
-Rust/Tokio Runtime 是单机调度器。它使用 SQLite WAL、短事务和有界异步任务。Codex App Server 由独立服务管理，以专用 Unix socket 提供 WebSocket JSON-RPC。Rust Runtime 启停只管理自己的连接，App Server 进程、配置和版本有独立生命周期。一个 App Server 可以承载多个 Worker 的受管顶层 thread。[传输协议](08-codex-app-server-contract.md)
+Runtime 负责把 Task 可靠地推进到终态，并把状态、耗时和产物引用留给 CLI、Leader 或上层按需查询。它按项目配置和 Worker 占用调度顶层任务。Codex App Server 执行原生轮次，轮次内的 Subagent 由 Codex 管理。
+
+本章描述目标架构。当前实现、协议复验与待验证能力分别见[实施计划](../todo.md)和[协议证据](08-codex-app-server-contract.md)。
+
+Runtime 是单机 Rust/Tokio 进程，使用 SQLite WAL、短事务和有界异步任务。Codex App Server 独立驻留，通过专用 Unix socket 提供 WebSocket JSON-RPC，一个服务可承载多个 Worker 的受管顶层 thread。Workspace 管理工作目录，Artifact Store 保存需保留的结果和证据。[系统总览](index.md) · [传输协议](08-codex-app-server-contract.md)
+
+<a id="module-boundaries"></a>
+
+### 1.1 模块边界
+
+![Runtime 内部模块交互，包含命令与唤醒、推进与执行、状态回写、结算与查询](../architecture-components-v2.png)
 
 ```mermaid
 flowchart LR
-    Client[CLI / 上层] --> App[Transition Service]
-    Client --> Query[只读查询]
-    Query --> State
-    Scheduler[Scheduler / Worker Supervisor] --> App
-    App <--> State[(SQLite 与 Outbox)]
-    State --> Executor[Action Executor]
-    Executor <--> Adapter[Codex Adapter]
-    Adapter <-->|Unix socket| Server[独立 Codex App Server]
-    Adapter --> Recover[事件分发与对账]
-    Recover --> App
-    Executor --> Git[Git / Workspace]
-    Executor --> Files[Artifact Store]
-    Executor --> App
+    Client["CLI / Leader / 上层"]
+    subgraph RT["Rust Runtime"]
+        State["任务状态与命令"]
+        Query["只读查询"]
+        Drive["任务推进循环"]
+        Schedule["调度"]
+        Execute["轮次执行与恢复"]
+        Settle["结算"]
+        IO["有界后台文件作业"]
+    end
+    DB[("SQLite")]
+    Codex["Codex 协议适配器"]
+    Server["独立 Codex App Server"]
+    Workspace["Git / Workspace"]
+    Artifacts["Artifact Store"]
+
+    Client -->|提交命令| State
+    Client -->|读取| Query
+    Query --> DB
+    Query --> Artifacts
+    State -->|事务提交| DB
+    DB -->|读取最新状态| Drive
+    State -.->|提交后唤醒| Drive
+    Drive --> Schedule
+    Drive --> Execute
+    Drive --> Settle
+    Schedule -->|申请占用| State
+    Execute -->|应用观察| State
+    Settle -->|提交结算| State
+    Execute --> Codex
+    Codex <-->|Unix socket| Server
+    Execute -->|准备目录| IO
+    Settle -->|捕获与落盘| IO
+    IO --> Workspace
+    IO --> Artifacts
 ```
 
-| 模块 | 职责 |
-| --- | --- |
-| Runtime API | 验证调用者、解析命令，提交业务动作，或从已提交的 SQLite 快照读取运行状态。 |
-| Transition Service | 唯一业务写入入口。管理授权、业务版本、事务、占用和 outbox。 |
-| Scheduler / Supervisor | 调度符合资格的任务，在每个 Worker 内串行协调派发、介入和取消。 |
-| Action Executor | 执行持久步骤，报告已知或未知结果。 |
-| Codex Adapter | 执行握手、匹配请求、分发事件与审批、查询历史，报告原生事实。 |
-| Git / Workspace 与 Artifact Store | 创建、物化工作目录，捕获不可变 ChangeSet 和证据，执行已授权的回收。 |
+| 模块 | 拥有的职责 | 交给下一步的信息 |
+| --- | --- | --- |
+| 任务状态与命令 | 校验授权与幂等；用短事务受理命令、申请占用、应用观察和提交终态。用当前阶段、执行归属和适用的版本或标识做条件更新。 | 已提交的状态、动作和证据引用。 |
+| 调度 | 从 SQLite 挑选可推进的候选，处理已分配 Worker 的暂停、退避和占用。首次派发通过后端、模型、授权和磁盘预检后，以条件事务取得 Worker 占用和原生轮次额度。 | 允许继续的 Task。扫描得到的候选仅供尝试，事务成功后才取得持久占用。 |
+| 轮次执行与恢复 | 准备工作目录和执行上下文，登记派发，处理原生 thread/turn 绑定、结构化用户请求、补话、中断和断线对账。同一 Task/Worker 由一个运行者协调，每条连接由一个接收循环收包，并为取消、审批和回复保留处理机会。 | 已核对的原生身份、终态、停止写入证据和所需输出引用，或可查询的未知原因。 |
+| 结算 | 读取已保存的轮次归属、终态、停止证据和合同所需输出，捕获并校验结果或 ChangeSet。证据齐备时可独立于 App Server 连接完成结算。 | 终态、时间、原因及产物引用。最终引用、终态和剩余领域占用释放在同一事务提交。 |
+| 任务推进循环 | 按 Task ID 读取最新状态，选择一次动作，将长操作交给相应模块后返回。前台和驻留入口复用状态规则、有界并发和退避。 | 可继续的 Task 或下一次检查时机。 |
+| 只读查询 | 从已提交的 SQLite 记录和不可变 Artifact 引用提供状态、时序、耗时、搜索和待答请求。 | 调用方按需拉取的数据。 |
 
-领域逻辑与 Codex 消息类型隔离。配置变更、用户命令、调度建议及外部观察都经过同一状态转换入口。
+Codex 适配器负责协议转译、请求关联、通知解析和历史读取。轮次执行把协议结果转为带执行归属的观察，任务状态层按领域规则应用。Workspace 和 Artifact Store 封装文件操作。Codex 调用和文件操作在 SQLite 写事务外执行。Git、目录捕获、校验和文件落盘走有界后台作业，完成后交回状态入口复核归属并提交。轮次连接持续处理控制消息和关键观察，流式输出与慢文件作业各自受限。[领域模型](03-domain-model.md) · [运行查询](09-runtime-queries.md)
+
+<a id="module-communication"></a>
+
+### 1.2 命令、观察与唤醒
+
+| 交互 | 示例 | 交接方式 |
+| --- | --- | --- |
+| 命令 | 提交、取消、补话、回答待处理问题 | 显式调用状态入口。事务提交后返回受理结果，执行结果通过查询获取。 |
+| 观察 | 确认原生轮次归属、收到终态、确认写入停止 | 携带适用的 Task、执行和原生标识，校验阶段后持久化。重复观察可幂等应用，迟到的观察受当前归属及阶段约束。 |
+| 进程内唤醒 | 待处理命令已提交、任务可以结算、Worker 释放 | 提交后发送轻量通知，按 Task ID 有界合并。收到通知后重新读 SQLite。正文、转录和流式增量沿各自通道处理。 |
+| 只读查询 | 状态、搜索、耗时、产物和待答问题 | 读取已提交的业务记录，按引用读取留存证据。 |
+
+推进方式借鉴 Kubernetes 的 reconcile 循环。通知负责唤醒，当前已提交状态决定下一步。同一 Task 的通知可重复、乱序或丢失。同一 Task 正在推进时收到新唤醒，合并为推进完成后的再检查。Runtime 启动时扫描未完成任务，运行时定期扫描兜底，覆盖跨进程 CLI 写入、队列饱和以及提交后通知丢失。[Kubernetes 控制器](https://kubernetes.io/docs/concepts/architecture/controller/) · [Controller Runtime Reconciler](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/reconcile#TypedReconciler) · [Kubernetes Workqueue](https://github.com/kubernetes/client-go/blob/master/util/workqueue/queue.go)
+
+SQLite 保存需要恢复的状态、命令事实、最低结算证据和引用。首轮拆分沿用现有任务、派发身份、控制动作与恢复记录；需要时补齐可独立结算的证据。未来有明确的持久投递或外部订阅需求时，再按数据设计引入 Outbox。核心推进靠读状态和补扫恢复。[数据与动作](05-data-and-actions.md)
+
+### 1.3 关键交接顺序
+
+1. 提交入口保存身份、输入和意图。调度挑选候选，预检通过后以条件事务取得原生轮次额度和 Worker 占用，再进行准备和派发。
+2. 执行模块保存派发身份和恢复上下文，调用 App Server。交付未知时靠原生身份和历史对账，期间继续持有相关占用。
+3. 执行模块处理协议定义的用户请求，保存可查询的待答记录并继续收包。CLI 或上层提交答案，原连接上的运行者核对请求仍有效后应答。等待期间保留原生轮次额度和领域占用，有可用额度的其他 Worker 继续调度。
+4. 轮次执行持久化执行归属、原生终态、停止写入证据和合同所需输出引用。达到[额度归还条件](#capacity)即可归还原生额度。结算另行捕获和校验结果，在最终事务复核取消决定及归属，提交终态和剩余领域占用释放。证据齐备时后端离线也可继续结算。
+5. 查询随后能读取结果。Task 有独立的完成状态，上层可按自己的节奏查询和处理。
 
 <a id="recovery"></a>
 
 ## 2. 启动与恢复
 
-1. 获取状态目录的进程锁，加载 SQLite、未结算动作、待处理审批和证据引用。此时冻结新派发。
-2. 连接专用 App Server，握手并开始收集通知。校验部署版本和能力。用配置的历史命名空间及已登记 thread 的可验证身份核对归属。socket 路径相同只证明连接到了该地址。
-3. 按 SQLite 中 Session 绑定的 `thread.id` 读取线程状态、轮次和 item 历史。通过已核实的原生轮次绑定定位原 Attempt 和 Turn，补收已完成结果，核对审批及目录占用。
-4. 对确认仍活跃的受管线程重新订阅。核对开始读取时和订阅后收到的新观察，按原生标识合并。对刚结束的轮次补收历史并重新核对结算证据。
-5. 同一事务记录恢复结果和剩余 Hold。恢复无阻塞且满足配额的调度。未知动作继续保留占用和证据缺口。
+1. 获取状态目录进程锁，读取 SQLite 中的派发、控制动作、占用和证据。普通重启中恢复可由本地证据推进的结算，同时核对专用 App Server 的部署版本、能力和历史命名空间。旧备份从只读对账开始。
+2. 以 Task 为单位恢复。按已登记的 Session、原生 thread/turn 和派发身份核对归属。对仍在运行的轮次按读取、订阅、再读取处理窗口内的新观察。归并响应、通知和历史后提交已核实的事实，再决定是否有控制动作或结算可推进。
+3. 按故障范围限制调度。共享派发条件满足后，授权、额度及相关资源检查通过的 Task 可以推进。未核实的执行继续计入相关占用，便于其他任务使用真实可用的额度。
 
-Runtime 只从一个受管状态目录写入任务线程。部署为对应 Runtime 提供专用控制 socket，并限制其他写入客户端。SQLite 锁保护本项目的调度进程。观察到外部输入或命名空间不符，冻结受影响的自动动作并记录冲突。
+Runtime 通过状态目录进程锁和专用 socket 管理受管写入。连接地址用于寻址，执行归属还需用历史命名空间及原生标识核对。查询在 SQLite 可读时继续提供已提交视图和阻塞明细。[运行查询](09-runtime-queries.md)
 
-| 场景 | 处理 |
+| 场景 | 影响与恢复 |
 | --- | --- |
-| 只有 Rust Runtime 重启 | App Server 仍运行。按同一 thread/turn 接回事件，或补收重启期间已结束的结果。 |
-| App Server 自己退出或重启 | 先只读查历史。保留未知交付和停止占用，只有证据充分或经人工核实才结算。 |
-| Rust 找不到 App Server | 退避重连，冻结新副作用。查询继续返回 SQLite 中已提交的状态与 attention，进度以重新取得的证据为准。 |
-| 事件丢失或重复 | 通过 Session、原生 turn 和 item 识别事实，重新读取历史补缺。已结算的 Turn 继续使用原绑定。流式增量按当前连接处理，持久结果以可核对的快照或终态为准。 |
-| `thread/start` 响应丢失 | 暂停发送 prompt。满足[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)时，可关闭本地 Attempt 并释放占用，保留孤儿候选和创建未知证据。 |
-| 从旧备份恢复 | 先隔离快照中的旧 outbox 和待审批项，只读核对外部进度。逐项恢复已核实的资源和动作。[备份恢复](05-data-and-actions.md#restore-backup) |
+| SQLite 无法可靠提交 | 冻结需要持久化保护的新副作用，保留已记录的占用。恢复可靠写入后按当前状态对账。 |
+| App Server 不可用、身份未核实或不符 | 暂停受该后端影响的新派发和控制，退避重连。已保存充分证据的任务继续本地结算。 |
+| 单个 Task 的交付、停止或资源归属未知 | 保留相关 Task、Worker 和工作区的占用，交付或停止未知时继续计入原生额度。其他任务在共享条件和额度允许时正常调度。 |
+| 只有 Rust Runtime 重启 | App Server 继续运行。按原 thread/turn 接回事件或补收终态，避免重复派发和结算。 |
+| App Server 退出或重启 | 按既有身份读取历史和核对停止证据。事件缺口从可验证的快照补收，未知部分继续保留。 |
+| 从旧备份恢复 | 全局进入只读对账，隔离快照中的未结算外部动作和回复。共享证据核验完成后，按已核实的资源范围恢复新派发，相关旧动作继续隔离。[备份恢复](05-data-and-actions.md#restore-backup) |
 
-轮次或审批在对账期间可能继续变化。对账时缓存观察，结算前检查新到事件。重连只为查证和观察，新的生成仍需走有明确身份和意图的派发动作。[协议证据](08-codex-app-server-contract.md)
+`thread/start` 响应丢失按[准备阶段放弃条件](04-lifecycles.md#abandon-preparation)处理。迟到或重复的观察关联到原执行。新的生成走已授权且有持久身份的派发动作。[协议证据](08-codex-app-server-contract.md)
 
 ## 3. 派发与取消
 
-派发顺序为保存输入和意图 → 提交命令与 outbox → 核对 thread 当前执行占用、实际沙箱权限和前序写入状态 → 在短事务中复核当前授权、Revision 和 Hold，并标记 dispatch_started → 发 `turn/start` → 保存外部响应、通知或未知。已开始且无法确认交付的请求，只读查历史和相关证据。[执行权限](01-context-and-decisions.md#workspace-permissions)
+派发顺序为保存输入和意图 → 提交命令与可恢复的待处理记录 → 核对 thread 当前执行占用、实际沙箱权限和前序写入状态 → 在短事务中复核当前授权、Revision 和 Hold，并标记 dispatch_started → 发 `turn/start` → 保存外部响应、通知或未知。已开始且无法确认交付时，按动作的[核对与重发规则](08-codex-app-server-contract.md#rpc-recovery)读取历史及相关证据。[执行权限](01-context-and-decisions.md#workspace-permissions)
 
 Task 首次派发前，核对受管 thread 当前没有活跃轮次。收到响应后，确认返回的原生轮次属于这次派发，再登记绑定。若返回已绑定的旧轮次，或归属仍无法确认，保存观察和冲突，保留现有绑定及占用，冻结相关派发并对账。响应、通知和历史均通过同一个状态转换入口补充证据。[原生身份与接口](08-codex-app-server-contract.md#native-identity)
 
 取消顺序为记录请求并冻结新派发 → 撤销尚未开始的发送 → 核对目标原生 thread 和 turn → 按需发 `turn/interrupt` → 等终态并检查相关工具和写入 → 保存证据并结算。若之前的发送仍可能迟到，或写入静止无法核实，保留占用。以 SQLite 首个已提交的业务决定处理取消与自动结算的竞态。[结算规则](04-lifecycles.md)
 
-自动结算由 Supervisor 在取得原生终态证据后推进。核实停止写入，完整捕获合同要求的产物，并持久化证据与引用，再提交终态和占用释放。遇到持久化失败或证据缺口时保留待结算状态，恢复后沿用原记录重试。调用方无需持续在线。
+轮次执行把结算需要的观察交给任务状态入口。结算从已提交的证据继续，按任务合同捕获并登记产物。持久化失败时保留待结算状态，恢复后沿用原执行和捕获动作重试。证据有缺口时回到相应对账路径。[结算证据与持久化](05-data-and-actions.md#settlement-evidence)
 
 ## 4. Runtime 控制接口
 
@@ -88,9 +141,19 @@ Task 首次派发前，核对受管 thread 当前没有活跃轮次。收到响�
 
 审批恢复分三类。已批准且可继续的工具执行纳入续跑验收。断线前已出现的待审批请求在重连后核对有效性。离线期间新出现的审批按部署版返回处理：请求仍有效则交给人，已被拒绝或轮次已结束则记录结果，后续动作重新走明确授权。
 
+<a id="capacity"></a>
+
 ## 5. 容量与保留
 
-分别计量活跃轮次、待结算执行、写入占用及磁盘使用。磁盘统计覆盖 App Server 历史、在途和保留中的 worktree、Artifact 及 SQLite/WAL。未知派发继续占用容量，已结算的空闲 thread 可以卸载，保留历史仍计入磁盘。
+| 资源 | 取得与释放 |
+| --- | --- |
+| 本地处理并发 | 对推进、原生观察和后台文件作业实行有界并发。单步推进在交接后归还处理名额，连接和文件作业由各自的执行路径控制。取消、回复和恢复的处理机会独立于新派发额度。 |
+| 原生轮次额度 | 复用 `max_active_executions` 作为上限。已预留、在途、阻塞待答及交付或停止未知的执行计入额度。持久化已核实的轮次终态和写入静止证据，或确认未派发且排除迟到风险后，归还额度。Runtime 重启按持久记录重建。 |
+| Worker 与工作区占用 | 按领域规则互斥。原生额度归还后，Worker assignment、Attempt、Turn 和 WorkspaceAccess 仍按生命周期推进，剩余占用随 Task 结算事务释放。工作区可保留供查询或经授权回收。 |
+
+例如 A 的原生执行和写入都已停止，A 仍持有目录等待产物登记。有可用额度时，另一 Worker 的 B 可以通过预检后认领。[生命周期](04-lifecycles.md#stop-evidence)
+
+磁盘统计覆盖 App Server 历史、在途和保留中的 worktree、Artifact 及 SQLite/WAL。已结算的空闲 thread 可以卸载，保留历史仍计入磁盘。
 
 磁盘配额留出 SQLite、取消动作和关键结算证据的空间。最低预留量由 `min_settlement_free_bytes` 配置。部署通过独立卷或实际可执行的配额限制在途工具和历史写入侵占预留空间，监控阈值用于提前暂停新派发。达到阈值时优先保留结算所需记录，暂停非关键抓取，展示占用和回收候选，继续处理在途任务。若连关键记录也无法持久化，冻结新副作用，保留未结算占用并报告故障。
 
@@ -106,12 +169,17 @@ Task 首次派发前，核对受管 thread 当前没有活跃轮次。收到响�
 | 原生轮次唯一归属 | 同一轮次的响应、通知和重连历史只形成一条绑定。重复绑定到另一本地 Turn 时，即使原 Turn 已结算也会被拒绝。返回旧轮次或归属不明时保留原绑定，冻结相关派发并对账。 |
 | 派发不确定 | 丢失 `thread/start` 响应且能证明从未派发时，安全放弃本地准备；模拟迟到响应，确认旧 Attempt 保持终态。丢失 `turn/start` 响应时先对账，未知执行不重复派发。 |
 | 隔离与取消 | A、B 两个 Worker 并行。取消 A，核对其目标和终态，确认 B 继续。A 的写入证据不足时继续持有目录占用。 |
+| 控制响应 | A 持续输出或捕获大产物时，B 的取消、审批或回复可以及时推进。 |
+| 额度与占用 | 上限为 1。A 已证实静止但待结算时，B 在另一 Worker 获得额度，A 的目录占用保留。A 的派发或停止未知时仍计入额度。 |
+| 局部恢复 | 单任务历史不全时保留其 Hold，其他无冲突且满足共享条件的任务可派发。后端离线时，证据齐备的 Task 可完成本地结算。 |
+| 唤醒兜底 | 合并同一 Task 的唤醒，处理期间的新写入可再次检查。乱序、丢失、队列满和跨进程写入经启动或周期扫描补足。 |
 | 自动结算 | 上层离线期间 Task 自动完成。后台工具仍在写时保持待结算和目录占用。完整捕获后确认缺少必要产物则失败。临时持久化故障恢复后继续同一次结算。取消与结算竞争时核对两种提交顺序及迟到的证据。 |
-| 运行查询 | 联合使用搜索和筛选并正确翻页。App Server 断线时仍可读已记录状态与 attention。清理 worktree 后仍可查询历史时序和已保留的产物。 |
+| Writer 停止证据 | 用部署版验证 Shell 及原生 Subagent 的停止证据。正常结束可结算，仍在后台写入或证据不全时保留占用。 |
+| 运行查询 | 联合使用搜索和筛选并正确翻页。检查阻塞原因、影响范围、起点和下一步处理方。App Server 断线时仍可读已记录状态与 attention。清理 worktree 后仍可查询历史时序和已保留的产物。 |
 | 有效权限 | 在临时目录中验证只读 Worker 写入被拦截；Writer 可写自己的 worktree，向未授权目录写入被拦截。审批同时校验工具动作和目标。 |
 | **Runtime 重启续跑** | 使用同一个独立 App Server，启动两个 Worker。让测试工具在断线窗口内继续做可观察的工作。终止并重启 Rust Runtime，验证原 thread/turn 的工具继续执行，接回在途轮次，补收断线期间完成的结果，各只登记一次。 |
 | 离线期间的审批 | 分开验证已批准工具继续执行、已有审批重连，以及离线期间首次出现审批。按部署版记录继续、等待或拒绝，已无效请求交由人工处理后续。 |
 | App Server 重启与旧备份恢复 | 单独终止 App Server 验证只读对账。恢复一份早于 `turn/start` 的 SQLite 备份，Codex 中保留已执行记录，确认旧动作被隔离且不重复发送。 |
 | 存储与交接 | 验证 SQLite 排他约束、Artifact 断点及 ChangeSet 交接。达到磁盘阈值后，在途增长受部署配额约束，控制面仍可持久化取消动作和关键结算证据。 |
 
-实施先验证协议和独立进程续跑，再实现领域事务、单 Worker 流程和并发结算，最后验证目录交接、容量及长时间运行。部署版本须通过含真实工具的续跑测试，才能作为首版发布后端。测试使用自己拥有的 thread、App Server 和工作目录。[协议基线](08-codex-app-server-contract.md)
+先验证 RPC 恢复和 Writer 停止证据，再拆推进、连接和额度，接着完善独立结算与恢复，最后引入唤醒和查询明细。部署版本须通过含真实工具的续跑测试。测试使用自己拥有的 thread、App Server 和工作目录。[协议基线](08-codex-app-server-contract.md) · [分阶段实施计划](../todo.md)

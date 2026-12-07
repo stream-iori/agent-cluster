@@ -76,6 +76,8 @@ Worker 一次一个 Task 是不变量，不提供可调到大于 1 的选项。W
 
 ### 驻留 Runtime 的生效配置
 
+目标架构沿用 `max_active_executions` 配置键，数值限制已预留、活跃或结果未知的原生轮次额度。拆分后，已确认轮次结束和写入静止、仅等待产物登记的任务归还原生额度，继续持有领域占用。配置文件沿用原键和取值，上线时明确计数口径的变化。[容量口径](06-runtime-architecture.md#capacity)
+
 `runtime check` 的 `effective_config` 展示配置文件在下一次启动所采用的配置和字段来源。后端不可用时仍返回本地视图。项目上下文 `context_file` 与 Worker 的 `instructions_file` 由 Runtime 启动时读取，相对路径以配置文件所在目录为基准。
 
 Worker 的 `allowed_task_modes` 和 `allow_interactive` 与现有仓库、Writer 和写路径授权共同约束受理与首次派发。收紧配置后，超出授权的队列项保留并显示等待原因。带版本的上下文文本作为任务输入，操作权限由后端沙箱和 Runtime 授权维护。
@@ -210,14 +212,18 @@ state/
 
 同一 Turn 可多次读取输出，新捕获使用不同 capture ID。同一捕获动作在恢复时沿用持久记录的 ID，以去重登记。快照记录原生 thread、turn、适用的 item ID、来源、时间范围和缺失情况。Codex 服务侧历史与 Runtime 备份的 SQLite 和 Artifact 分别维护，依赖的关键证据按来源存入 Artifact。可按 hash 去重，但逻辑版本与引用不能丢失。
 
+<a id="settlement-evidence"></a>
+
 ### 4.2 写入与崩溃窗口
 
 Artifact Store 的生命周期独立于 worktree。需要跨 Task 使用或在工作区清理后查询的文件，须先捕获到受管存储并完成登记。
 
+轮次观察或历史对账先保存结算输入，包括 Task、Attempt 与原生 thread/turn 的绑定、终态和原因、停止写入的证据、合同与工作区基线以及所需输出引用。可信的原生事件与历史通过同一状态入口应用。捕获阶段使用可校验的持久引用，后端暂不可用时仍可从已有证据恢复。SQLite 记录状态和引用，需留存的正文按 Artifact 规则写入。
+
 1. 写临时文件并计算内容 hash，校验预期大小。
 2. fsync 文件，原子 rename 到新版本路径，再 fsync 目录。
 3. 在 SQLite 事务中登记 artifact 和依赖它的状态。
-4. 占用可安全释放且必要记录齐备时，Transition Service 在同一事务提交 Task 终态和占用释放。临时写入故障保持待结算，补存沿用原任务及捕获动作。
+4. 必要记录齐备时，Transition Service 复核执行归属和先提交的取消决定，在同一事务提交 Task 终态、必要产物引用和剩余领域占用释放。临时写入故障保持待结算，补存沿用原任务及捕获动作。
 
 rename 成功但事务没提交会留下孤立文件。启动扫描将文件列为待核对项。来源、hash 和关联 Action 可验证时可补登记，其余交由人清理。
 
@@ -267,6 +273,8 @@ stateDiagram-v2
 
 ### 5.2 outbox 与崩溃
 
+本节是待执行步骤需要持久投递时的目标设计。现阶段单机 Runtime 使用已持久化的任务、派发和控制记录推进，进程内通知可由扫描补足。各 RPC 已开始但结果未知时按具体动作核对证据和重发条件。[RPC 核对与重发](08-codex-app-server-contract.md#rpc-recovery) · [命令、观察与唤醒](06-runtime-architecture.md#module-communication)
+
 - 可安全发送的待执行 step 与领域状态同事务提交。
 - Executor 在发送前持久标记 dispatch_started；claim 超时或 daemon 重启不使已开始 step 自动回到可重发。
 - dispatch_started 后崩溃，即使实际还没发出，也按可能已发出处理，只读对账。
@@ -299,7 +307,7 @@ Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、
 | 分配 Worker 和准备目录 | assignment、Attempt、目录占用 | 基线与输入版本 | 需要时物化 Git worktree |
 | 创建 thread | 创建意图、原生引用或未知 | 关联证据和配置快照 | `thread/start` |
 | 派发或补话 | Turn、dispatch 或独立补话 Action | prompt、补话、响应 | `turn/start` 或 `turn/steer` |
-| 轮次结算 | 原生终态、Task 结论、原因、时间及占用释放 | 已登记的必要产物与证据 | 读取历史或目录 |
+| 轮次与结算 | 原生归属、终态、静止证据和输出引用；原生额度归还；Task 终态和剩余领域占用释放 | 合同需要的输出、证据和已登记的产物 | 证据不足时查历史；证据齐备后读取目录并捕获 |
 | 等待审批与决定 | 待处理请求、Hold、人的决定 | 审批内容与依据 | 向仍有效的请求回复 |
 | 等待输入与回复 | 请求归属、问题、选项、有效性、回复 Action 及投递证据 | 不可变答案内容 | 回应当前连接上仍有效的原请求 |
 | 取消 | cancel request、冻结派发、分步证据和结算 | 最近输出与目录状态 | 需要时发 `turn/interrupt` |
@@ -312,4 +320,4 @@ Summary 保存 covered event sequence、源对象 revision、Task/Session IDs、
 
 Task/Project 完成不删数据；资源回收、Session 归档、Artifact 清理各为独立显式动作。审计记录默认保留；备份和归档不能破坏引用。敏感原生对话、transcript 和代码快照按私有运行数据处理，不提交仓库、不输出凭据。
 
-Task 终态和本次执行占用释放在同一结算事务中提交。资源回收独立授权并审计。
+Task 终态和本次剩余领域占用释放在同一结算事务中提交。资源回收独立授权并审计。

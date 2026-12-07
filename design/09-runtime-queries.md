@@ -9,7 +9,7 @@
 | `task.submit` | 提交成功后返回 `task_id` 与初始状态。相同幂等键和请求重用已登记的提交回执，请求内容不同时返回冲突。 |
 | `task.status(task_id)` | `task_id`、`status`、`attention`、`updated_at`。 |
 | `task.list(project_id, query, filters, cursor)` | 任务摘要和下一页游标。摘要包含状态字段、目标、范围、当前或最近一次分配的 Worker、提交和结算时间、可用的失败或取消原因。 |
-| `task.execution(task_id)` | Task 结算原因与时间、历次 Worker 分配及 Attempt、关联 Session 和 Turn、原生执行结果、阻塞原因和结算证据引用。 |
+| `task.execution(task_id)` | Task 结算原因与时间、历次 Worker 分配及 Attempt、关联 Session 和 Turn、原生执行结果、可选的阻塞明细和结算证据引用。 |
 | `task.artifacts(task_id)` | 已登记的输入和输出产物引用。包含产物 ID、用途、类型、版本或 hash、大小、登记时间和来源。 |
 | `task.input_requests(task_id)` | 本地请求 ID、来源 Turn、问题和选项、阻塞属性、有效性及回复进度。 |
 
@@ -29,6 +29,14 @@
 使用 Runtime 的 Codex Worker 配置派发后，`task.execution` 返回 `codex_profile`。其中 `requested` 是请求设置，`thread_confirmed` 来自 App Server 的线程回执，`subagents` 和 `role_revisions` 是注册的角色设置及其版本。子角色配置不表示角色已被使用。旧记录缺省该字段，恢复或变更配置时也沿用原快照。
 
 驻留 Runtime 首次派发的任务通过 `task.execution` 返回 `execution_policy`，包含派发时权限和等待时限、项目上下文与 Worker 指令的路径和 SHA-256。正文存入私有恢复记录。配置变更或断线恢复后仍可查询原快照。旧记录缺省该字段。
+
+目标查询契约在 `task.execution` 中增加可选的 `blockers`。每项包含稳定原因码 `reason_code`、影响范围 `scope`、阻塞开始时间 `since` 和下一步处理方 `next_actor`。范围指出对应的 Runtime、后端、Task、Worker 或工作区。已核实的阻塞起点用 UTC 表示，旧记录没有可信时间时为 null。处理方区分 Runtime 自动推进、用户答复和运维处理。既有 `status` 和 `attention` 继续提供摘要。
+
+| 当前阻塞 | 查询方可据此判断 |
+| --- | --- |
+| 等待用户输入 | 查看该 Task 的有效问题并提交答复。 |
+| 额度暂满或后端暂时不可用 | 由 Runtime 在共享条件恢复后推进。 |
+| 原生归属冲突或停止证据需人工核实 | 查受影响的执行和资源，按证据决定后续。 |
 
 ## 2. 搜索与分页
 
@@ -75,4 +83,4 @@
 | `task.input_requests(task_id)` | 从 SQLite 读取请求。`pending` 表示已核实仍待处理，`unknown` 表示需要对账，`closed` 表示已关闭。已登记回复的请求继续显示投递进度。 |
 | `input.respond(input_request_id, answers)` | 以本地 ID 定位请求，按问题 ID 校验答案及允许的选项或自由文本。持久化回复 Action 后返回受理回执，执行器再向 App Server 回传。 |
 
-调用方按权限查询和答复。相同幂等键与答案重用原回执，每条请求只登记一份答复。发送前复核当前连接的原生请求以及原 Turn，确认仍有效且未进入取消流程。断线后旧请求标记为 `unknown`，确认仍在当前连接有效后才可回复。已进入发送边界但结果不明时先对账。轮次结束或收到对应的 `serverRequest/resolved` 后关闭请求，迟到的答案返回失效。协议关联和状态转换依据服务端消息处理。[协议识别与回复](08-codex-app-server-contract.md#user-input)
+调用方按权限查询和答复。相同幂等键与答案重用原回执，每条请求只登记一份答复。发送前复核当前连接的原生请求以及原 Turn，确认仍有效且未进入取消流程。断线后旧请求标记为 `unknown`，确认仍在当前连接有效后才可回复。已进入发送边界但结果不明时先对账。轮次结束或收到对应的 `serverRequest/resolved` 后关闭请求，迟到的答案返回失效。回复进度分别记录持久受理、本地已发送、原请求关闭及已取得的原生采纳证据。关闭可由答复、取消或轮次结束触发。协议关联和状态转换依据服务端消息处理。[协议识别与回复](08-codex-app-server-contract.md#user-input)

@@ -209,5 +209,5 @@ ExecutionHold 是轻量控制记录：owner_type/id、reason、source_observatio
 4. 同一 Session 内，一个原生 `turn.id` 只绑定一个本地 Turn。已确认的绑定在结算和归档后继续有效。
 5. 同一 Turn 最多一个未澄清的发送。派发或停止未知期间保留相关占用。
 6. 同一物理路径最多一个受管写占用，捕获证据绑定确定的代码版本。
-7. Task 终态与本次执行占用释放在同一事务提交。轮次终态、写入静止和资源保留分别记录。Worker unhealthy 时保留任务分配。
+7. Task 终态与本次仍持有的领域占用释放在同一事务提交。轮次终态、写入静止和资源保留分别记录。原生轮次额度按停止证据独立归还。Worker unhealthy 时保留任务分配。[容量口径](06-runtime-architecture.md#capacity)
 8. 所有业务转换经过 Transition Service。外部副作用先记录意图。

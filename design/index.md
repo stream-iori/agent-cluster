@@ -19,7 +19,7 @@ flowchart LR
 | [03 领域模型](03-domain-model.md) | 角色、任务、会话和执行占用 |
 | [04 生命周期](04-lifecycles.md) | 状态转换、停止证据和竞态结算 |
 | [05 数据与动作](05-data-and-actions.md) | 配置、SQLite、Artifact 和外部动作 |
-| [06 Runtime 架构](06-runtime-architecture.md) | 进程边界、控制接口、恢复和发布门槛 |
+| [06 Runtime 架构](06-runtime-architecture.md) | 模块边界、事件交接、控制接口、恢复和发布门槛 |
 | [07 场景详解](07-scenario-walkthroughs.md) | 十个可用于验证设计的例子 |
 | [08 Codex App Server 协议](08-codex-app-server-contract.md) | 原生接口、恢复和[输入请求识别与回复](08-codex-app-server-contract.md#user-input) |
 | [09 运行查询](09-runtime-queries.md) | 状态、搜索、执行明细、时间口径和产物引用 |
@@ -34,7 +34,7 @@ Project → Task → Attempt → Turn ──绑定──→ Codex turn.id
 - Project 管目标和授权。Worker 是长期角色，固定归属一个 Project，一次只执行一个 Task。
 - Attempt 固定一次执行方案，首版使用独立 Session。一个 Task 执行一个工作轮次。运行中补话归入原 Turn，轮次结束后的追加工作创建关联 Task。
 - Session 绑定 `thread.id`，Turn 绑定所在 Session 中的 `turn.id`。已结算的轮次继续保留身份映射，供重连和历史对账复用。
-- 轮次终态、写入静止和 Task 结算有各自的记录。Task 终态与本次仍持有的执行占用释放在同一事务提交。
+- 轮次终态、写入静止和 Task 结算分别记录。原生轮次额度按停止证据归还，Task 终态与剩余领域占用释放在同一事务提交。
 - SQLite 保存业务事实和动作审计。Codex 历史提供执行证据，关键证据另外保存为 Artifact。
 
 ## 十个场景

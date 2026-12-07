@@ -24,7 +24,7 @@ codex app-server generate-json-schema --out /tmp/agent-cluster-codex-schema
 | App Server 在工具运行中单独退出 | Task `1be6c69f-4b61-4a58-b96a-647cf24a7ed5` 保留原 Turn `01a24bc0-1699-7ab2-a190-d3a25dd2f7ab` 和 `recovery_required`，Runtime 持续提供查询。 |
 | 用户输入与审批 | CLI 答案回到原 Plan 轮次。真实验收中，已批准的工具在断线后完成，Turn 为 `01a24bfb-5acf-7722-824e-f2920b055394`。断线前待审批和断线后才出现的审批，在观察连接接回原 thread 后均收到可核对的请求并拒绝，受控写入未发生。两项 Turn 分别为 `01a24bfb-5ad0-7472-ab54-efc7977d5574` 和 `01a24bfb-5ace-7c10-91d7-e57682d4ab6b`。Runtime 对旧请求失效和新请求归属的处理通过模拟协议测试。 |
 | 补话与备份对账 | CLI 补话动作 `d93f20aa-dabc-4e82-b627-92978cfc2b31` 收到原 Turn `01a24bca-4ba9-7012-8489-e14c6ad00a67` 的确认。两任务选择路径实际完成，备份副本只读查询下游原生终态。丢回执后按客户端消息 ID 找回轮次的场景通过模拟协议测试。 |
-| Writer | 真实 Writer 成功登记 ChangeSet。受控沙箱探针可写分配目录，写相邻目录被拒绝。 |
+| Writer | 真实 Writer 成功登记 ChangeSet。受控沙箱探针可写分配目录，写相邻目录被拒绝。Shell 与原生 Subagent 的停止证据另按目标部署版验收。 |
 | 仓库交接 | 在隔离的普通 Git 仓库中，Task `3002e983-d825-4a90-987a-3789d37f5293` 和 `05d0fc7d-a114-4456-acce-393c39c53c74` 的执行窗口重叠，各登记 ChangeSet。Task `773c4935-fade-49b1-a447-7bb4114eb4bd` 审查左侧版本，修复 Task `5911664c-88b4-4d2e-8fd1-729237b16b62` 在新 worktree 接续该版本。 |
 | 容量与回收 | 独立 96 MiB 测试卷上，新任务在低空间时保持排队并能取消。已在途任务 `97f1ed44-a901-4702-be40-9b4ebd9b8e70` 在原轮次结算并登记 3 项产物。受控 worktree 测试在回收后复用了原 ChangeSet。 |
 
@@ -72,9 +72,25 @@ App Server 由独立服务管理，Rust Runtime 只管理自己的连接。配�
 
 [历史查询](https://learn.chatgpt.com/docs/app-server#read-a-stored-thread-without-resuming) · [空闲卸载](https://learn.chatgpt.com/docs/app-server#unsubscribe-from-a-loaded-thread) · [断线期间工具卡住的旧版报告](https://github.com/openai/codex/issues/40306)
 
+<a id="rpc-recovery"></a>
+
+### 4.1 各类 RPC 的核对与重发
+
+发送前提交动作身份、目标、适用的执行归属和发送标记。进入发送边界后因超时、崩溃或断线失去结果，按可能已经发出处理。连接内 RPC ID 用于关联响应，持久派发标识用于从历史核对副作用。
+
+| 操作 | 发送前保存 | 可确认的结果与后续发送条件 |
+| --- | --- | --- |
+| `thread/start` | 创建意图、Attempt、历史命名空间和执行设置 | 由匹配响应或可验证的原生身份建立绑定。仅有名称、cwd 或时间时保留创建未知。满足安全放弃条件后，可明确授权新 Attempt 重新准备。 |
+| `turn/start` | 原 thread、Attempt、Turn、输入版本和客户端消息 ID | 用匹配响应及已核实的新轮次身份，或在历史中用同一客户端消息 ID 查证。确认无副作用且旧调用无迟到风险后，可经明确授权创建新发送动作。 |
+| `turn/steer` | 补话动作、输入引用、预计的 thread/turn 和用于对账的输入标识 | 用匹配响应或关联的原生输入核实。交付未知时读取原轮次历史。只有确认无交付、无迟到风险且原 Turn 仍活跃，才允许明确授权的新补话。 |
+| `turn/interrupt` | 中断意图、原生 thread/turn 和发送标记 | 匹配响应确认受理，原轮次终态确认执行停止，写入仍需独立核实。活跃快照只说明轮次仍活跃。交付未知时，自动重发要求部署版已验证对同一原生 Turn 重复调用的安全语义、原 Turn 仍活跃且原中断意图仍有效。证据不足时保留未知并继续观察。 |
+| 输入和审批回复 | 人的决定、原请求及连接身份、执行归属和回复动作 | 发送成功记录本地已发送，`serverRequest/resolved` 或轮次终态可关闭请求，采纳需有相应原生证据。进入发送边界后结果未知时先对账。旧连接的原请求 ID 保留用于审计。重新收到并核实为有效的新请求后，按当前请求登记和授权。 |
+
+写入静止的确认范围覆盖本 Task 的 Shell、原生 Subagent 和可能继续写入的工具。部署版证据须能说明相关执行均已结束，或相关写入路径已被可靠隔离。只看到父轮次终态、Shell RPC 返回或短时目录稳定时，静止仍待核实。[停止证据](04-lifecycles.md#stop-evidence)
+
 ## 5. 契约测试
 
-优先验证握手、事件关联、审批往返、历史分页及响应丢失。真实集成测试须覆盖独立 App Server 上的双 Worker 并发，包含 Runtime 重启前后仍在执行的工具、断线期间完成的结果、待审批请求、取消和 App Server 自身退出。以 [Runtime 验收](06-runtime-architecture.md#acceptance) 为发布门槛。
+优先验证握手、事件关联、审批往返、历史分页及响应丢失。真实集成测试须覆盖独立 App Server 上的双 Worker 并发，包含 Runtime 重启前后仍在执行的工具、断线期间完成的结果、待审批请求、取消和 App Server 自身退出。同时验证 Writer 使用 Shell、原生 Subagent 的正常结束和仍有后台写入的两条路径，并记录后端版本和判定依据。停止证据不充分时保留占用。以 [Runtime 验收](06-runtime-architecture.md#acceptance) 为发布门槛。
 
 <a id="user-input"></a>
 
