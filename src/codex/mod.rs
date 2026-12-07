@@ -1,4 +1,7 @@
+mod models;
 mod recovery;
+
+pub(crate) use models::ModelCatalog;
 mod rpc;
 mod turn;
 
@@ -22,7 +25,9 @@ pub struct Codex {
 pub struct Thread {
     pub id: String,
     pub policy_confirmed: bool,
-    model: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) service_tier: Option<String>,
 }
 
 pub struct StartedTurn {
@@ -30,10 +35,20 @@ pub struct StartedTurn {
     buffered: Vec<Value>,
 }
 
+pub(crate) struct ThreadOptions<'a> {
+    pub writer: bool,
+    pub interactive: bool,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub service_tier: Option<&'a str>,
+    pub roles: Option<Value>,
+}
+
 pub(crate) struct TurnOptions {
     pub writer: bool,
     pub interactive: bool,
     pub output_schema: Option<Value>,
+    pub reasoning_effort: Option<String>,
 }
 
 pub struct CompletedTurn {
@@ -72,12 +87,31 @@ impl Codex {
     pub async fn create_thread(
         &mut self,
         cwd: &Path,
-        writer: bool,
-        interactive: bool,
+        options: ThreadOptions<'_>,
     ) -> Result<Thread> {
+        let ThreadOptions {
+            writer,
+            interactive,
+            model,
+            reasoning_effort,
+            service_tier,
+            roles,
+        } = options;
         let mut params = json!({"cwd": cwd, "sandbox": if writer {"workspace-write"} else {"read-only"}, "approvalPolicy": approval_policy(writer, interactive)});
         if writer {
-            params["config"] = json!({"sandbox_workspace_write": {"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false}});
+            params["config"]["sandbox_workspace_write"] = json!({"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false});
+        }
+        if let Some(model) = model {
+            params["model"] = json!(model);
+        }
+        if let Some(tier) = service_tier {
+            params["serviceTier"] = json!(tier);
+        }
+        if let Some(effort) = reasoning_effort {
+            params["config"]["model_reasoning_effort"] = json!(effort);
+        }
+        if let Some(roles) = roles {
+            params["config"]["agents"] = roles;
         }
         let request = self.rpc.request("thread/start", params).await?;
         let (result, _) = self
@@ -88,6 +122,8 @@ impl Codex {
         Ok(Thread {
             id: required_id(&result, "/thread/id")?,
             model: result["model"].as_str().map(str::to_owned),
+            reasoning_effort: result["reasoningEffort"].as_str().map(str::to_owned),
+            service_tier: result["serviceTier"].as_str().map(str::to_owned),
             policy_confirmed: confirms_policy(&result, cwd, writer, interactive)
                 && result
                     .pointer("/thread/status/type")
@@ -108,6 +144,7 @@ impl Codex {
             writer,
             interactive,
             output_schema,
+            reasoning_effort,
         } = options;
         let thread_id = &thread.id;
         if interactive {
@@ -123,8 +160,17 @@ impl Codex {
         if let Some(schema) = output_schema {
             params["outputSchema"] = schema;
         }
+        if let Some(effort) = &reasoning_effort {
+            params["effort"] = json!(effort);
+        }
         if !writer && interactive {
             params["collaborationMode"] = json!({"mode":"plan","settings":{"model":thread.model.as_deref().context("thread did not report a model")?}});
+        }
+        if !writer
+            && interactive
+            && let Some(effort) = reasoning_effort
+        {
+            params["collaborationMode"]["settings"]["reasoning_effort"] = json!(effort);
         }
         let request = self.rpc.request("turn/start", params).await?;
         let (result, buffered) = self

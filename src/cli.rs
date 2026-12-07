@@ -411,7 +411,7 @@ async fn run_task(state: &Path, command: TaskCommand) -> Result<()> {
                 &task_id,
                 &socket,
                 &history_namespace,
-                Duration::from_secs(timeout_seconds),
+                runtime::RecoveryWait::Foreground(Duration::from_secs(timeout_seconds)),
             )
             .await?;
             print_json(&status)

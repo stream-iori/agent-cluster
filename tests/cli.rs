@@ -1739,3 +1739,517 @@ async fn upgrading_artifact_catalog_preserves_existing_steer_references() {
         FIRST_HELP.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn configured_workers_send_distinct_model_settings_and_keep_their_execution_snapshot() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("runtime.toml");
+    let context_file = fixture.root.join("project.md");
+    let instructions_file = fixture.root.join("worker.md");
+    fs::write(&context_file, "Original project context").unwrap();
+    fs::write(&instructions_file, "Original worker instructions").unwrap();
+    fs::write(
+        &conf,
+        format!(
+            r#"
+[runtime]
+max_active_executions=1
+recovery_timeout_seconds=7
+[app_server]
+socket_path={}
+history_namespace="profiles"
+connect_timeout_seconds=3
+[app_server.codex_defaults]
+service_tier="default"
+[projects.demo]
+repositories=[{}]
+context_file="project.md"
+[projects.demo.workers.leader]
+timeout_seconds=1
+instructions_file="worker.md"
+[projects.demo.workers.leader.codex]
+model="leader-model"
+reasoning_effort="high"
+service_tier="priority"
+[projects.demo.workers.leader.codex.subagents.scout]
+description="Review independently"
+model="worker-model"
+reasoning_effort="low"
+[projects.demo.workers.writer]
+timeout_seconds=1
+instructions_file="worker.md"
+[projects.demo.workers.writer.codex]
+model="worker-model"
+reasoning_effort="low"
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let config = conf.to_str().unwrap();
+    let spec_file = fixture.root.join("spec.json");
+    let mut ids = Vec::new();
+    for (worker, interactive) in [("leader", true), ("writer", false)] {
+        let mut spec = fixture.spec(worker);
+        spec["interactive"] = json!(interactive);
+        fs::write(&spec_file, spec.to_string()).unwrap();
+        let submitted = json_output(
+            fixture
+                .cli(&[
+                    "task",
+                    "submit",
+                    "--config",
+                    config,
+                    "--project",
+                    "demo",
+                    "--worker",
+                    worker,
+                    "--spec",
+                    spec_file.to_str().unwrap(),
+                ])
+                .await,
+        );
+        ids.push(text(&submitted, "task_id").to_owned());
+    }
+
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            for index in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let initialize = receive(&mut socket, "initialize").await;
+                let leader = initialize["params"]["capabilities"]["experimentalApi"] == true;
+                let (model, effort, tier) = if leader { ("leader-model", "high", "priority") } else { ("worker-model", "low", "default") };
+                send(&mut socket, json!({"id":initialize["id"],"result":{"codexHome":"/tmp"}})).await;
+                receive(&mut socket, "initialized").await;
+                send_profile_catalog(&mut socket).await;
+                let start = receive(&mut socket, "thread/start").await;
+                assert_eq!(start["params"]["model"], model);
+                assert_eq!(start["params"]["serviceTier"], tier);
+                assert_eq!(start["params"]["config"]["model_reasoning_effort"], effort);
+                if leader {
+                    let role = &start["params"]["config"]["agents"]["scout"];
+                    let role_file = Path::new(role["config_file"].as_str().unwrap());
+                    let parsed: toml::Value = toml::from_str(&fs::read_to_string(role_file).unwrap()).unwrap();
+                    assert_eq!(parsed["model"].as_str(), Some("worker-model"));
+                    assert_eq!(parsed["model_reasoning_effort"].as_str(), Some("low"));
+                    assert_eq!(role["description"], "Review independently");
+                }
+                let thread_id = format!("profile-thread-{index}");
+                let turn_id = format!("profile-turn-{index}");
+                send(&mut socket, json!({"id":start["id"],"result":{"thread":{"id":thread_id},
+                    "model":model,"reasoningEffort":effort,"serviceTier":tier,"approvalPolicy":"never",
+                    "sandbox":{"type":"readOnly","networkAccess":false}}})).await;
+                let turn = receive(&mut socket, "turn/start").await;
+                assert_eq!(turn["params"]["effort"], effort);
+                let prompt = text(&turn["params"]["input"][0], "text");
+                assert!(prompt.contains("Original project context"));
+                assert!(prompt.contains("Original worker instructions"));
+                if leader {
+                    let settings = &turn["params"]["collaborationMode"]["settings"];
+                    assert_eq!(settings["model"], model);
+                    assert_eq!(settings["reasoning_effort"], effort);
+                } else {
+                    assert!(turn["params"]["collaborationMode"].is_null());
+                }
+                send(&mut socket, turn_result(&turn, &turn_id)).await;
+                if index == 1 {
+                    // Keep the connection open until the Worker observation deadline closes it.
+                    if let Some(frame) = socket.next().await {
+                        assert!(!frame.is_ok_and(|message| message.is_text()));
+                    }
+                    return;
+                }
+                let answer = json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT}).to_string();
+                send(&mut socket, json!({"method":"item/completed","params":{"threadId":thread_id,"turnId":turn_id,
+                    "item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}}})).await;
+                send(&mut socket, terminal(&thread_id, &turn_id)).await;
+            }
+        }).await.unwrap();
+    });
+    let mut runtime = fixture
+        .command()
+        .args(["runtime", "serve", "--config", config])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    server.await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let original_id = loop {
+        let mut id = None;
+        for candidate in &ids {
+            let task = json_output(fixture.cli(&["task", "status", candidate]).await);
+            if task["turn_id"] == "profile-turn-1" {
+                assert_eq!(task["thread_id"], "profile-thread-1");
+                id = Some(candidate);
+                break;
+            }
+        }
+        if let Some(id) = id {
+            break id;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let before = json_output(fixture.cli(&["task", "execution", original_id]).await);
+    let original_policy = before["execution_policy"].clone();
+    assert_eq!(original_policy["timeout_seconds"], 1);
+    assert_eq!(original_policy["recovery_timeout_seconds"], 7);
+    assert!(original_policy["project_context"]["sha256"].is_string());
+    assert!(original_policy["worker_instructions"]["sha256"].is_string());
+    assert!(!before.to_string().contains("Original worker instructions"));
+
+    runtime.kill().await.unwrap();
+    fs::write(&context_file, "Updated project context").unwrap();
+    fs::write(&instructions_file, "Updated worker instructions").unwrap();
+    let config_text = fs::read_to_string(&conf).unwrap();
+    fs::write(
+        &conf,
+        config_text
+            .replace("leader-model", "new-leader")
+            .replace("worker-model", "new-worker")
+            .replace("timeout_seconds=1", "timeout_seconds=8")
+            .replace("recovery_timeout_seconds=7", "recovery_timeout_seconds=9"),
+    )
+    .unwrap();
+
+    fs::remove_file(&fixture.socket).unwrap();
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let worktree = fixture.worktree(original_id);
+    let recovery = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let initialize = receive(&mut socket, "initialize").await;
+                send(
+                    &mut socket,
+                    json!({"id":initialize["id"],"result":{"codexHome":"/tmp"}}),
+                )
+                .await;
+                receive(&mut socket, "initialized").await;
+                let thread = receive(&mut socket, "thread/read").await;
+                assert_eq!(thread["params"]["threadId"], "profile-thread-1");
+                send(
+                    &mut socket,
+                    json!({"id":thread["id"],"result":{"thread":{
+                        "id":"profile-thread-1","cwd":worktree,"status":{"type":"idle"}
+                    }}}),
+                )
+                .await;
+                let snapshot = receive(&mut socket, "thread/turns/list").await;
+                let answer =
+                    json!({"help_text": FIRST_HELP, "prompt_text": FIRST_PROMPT}).to_string();
+                send(&mut socket, json!({"id":snapshot["id"],"result":{"data":[{
+                "id":"profile-turn-1","status":"completed","items":[
+                    {"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}
+                ]
+            }]}})).await;
+                drop(socket);
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let initialize = receive(&mut socket, "initialize").await;
+                send(&mut socket, json!({"id":initialize["id"],"result":{"codexHome":"/tmp"}})).await;
+                receive(&mut socket, "initialized").await;
+                let models = receive(&mut socket, "model/list").await;
+                send(&mut socket, json!({"id":models["id"],"result":{"data":[
+                    {"model":"new-worker","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}
+                ]}})).await;
+                let thread = receive(&mut socket, "thread/start").await;
+                assert_eq!(thread["params"]["model"], "new-worker");
+                send(&mut socket, json!({"id":thread["id"],"result":{"thread":{"id":"new-thread"},
+                    "model":"new-worker","reasoningEffort":"low","serviceTier":"default","approvalPolicy":"never",
+                    "sandbox":{"type":"readOnly","networkAccess":false}}})).await;
+                let turn = receive(&mut socket, "turn/start").await;
+                let prompt = text(&turn["params"]["input"][0], "text");
+                assert!(prompt.contains("Updated project context"));
+                assert!(prompt.contains("Updated worker instructions"));
+                send(&mut socket, turn_result(&turn, "new-turn")).await;
+                send(&mut socket, json!({"method":"item/completed","params":{"threadId":"new-thread","turnId":"new-turn",
+                    "item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}}})).await;
+                send(&mut socket, terminal("new-thread", "new-turn")).await;
+            })
+            .await
+            .unwrap()
+    });
+    let mut runtime = fixture
+        .command()
+        .args(["runtime", "serve", "--config", config])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    fs::write(&spec_file, fixture.spec("after-restart").to_string()).unwrap();
+    let new_task = json_output(
+        fixture
+            .cli(&[
+                "task",
+                "submit",
+                "--config",
+                config,
+                "--project",
+                "demo",
+                "--worker",
+                "writer",
+                "--spec",
+                spec_file.to_str().unwrap(),
+            ])
+            .await,
+    );
+    let new_id = text(&new_task, "task_id");
+    recovery.await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for (id, model, effort) in [
+        (&ids[0], "leader-model", "high"),
+        (&ids[1], "worker-model", "low"),
+    ] {
+        loop {
+            let detail = json_output(fixture.cli(&["task", "execution", id]).await);
+            if detail["task"]["status"] == "completed" {
+                assert_eq!(detail["codex_profile"]["requested"]["model"], model);
+                if id == original_id {
+                    assert_eq!(detail["task"]["turn_id"], "profile-turn-1");
+                    assert_eq!(detail["execution_policy"], original_policy);
+                }
+                assert_eq!(
+                    detail["codex_profile"]["thread_confirmed"]["reasoning_effort"],
+                    effort
+                );
+                if model == "leader-model" {
+                    assert!(detail["codex_profile"]["role_revisions"]["scout"].is_string());
+                }
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{detail}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    loop {
+        let detail = json_output(fixture.cli(&["task", "execution", new_id]).await);
+        if detail["task"]["status"] == "completed" {
+            let policy = &detail["execution_policy"];
+            assert_eq!(policy["timeout_seconds"], 8);
+            assert_eq!(policy["recovery_timeout_seconds"], 9);
+            assert_ne!(
+                policy["project_context"]["sha256"],
+                original_policy["project_context"]["sha256"]
+            );
+            assert_ne!(
+                policy["worker_instructions"]["sha256"],
+                original_policy["worker_instructions"]["sha256"]
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{detail}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    runtime.kill().await.unwrap();
+}
+
+async fn send_profile_catalog(socket: &mut WebSocketStream<UnixStream>) {
+    let list = receive(socket, "model/list").await;
+    send(socket, json!({"id":list["id"],"result":{"data":[
+        {"model":"leader-model","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"priority"}]},
+        {"model":"worker-model","supportedReasoningEfforts":[{"reasoningEffort":"low"}],"serviceTiers":[{"id":"priority"}]}
+    ]}})).await;
+}
+
+#[tokio::test]
+async fn preflight_rejects_an_unverified_role_tier_even_when_the_model_offers_it() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("runtime.toml");
+    fs::write(
+        &conf,
+        format!(
+            r#"
+[runtime]
+max_active_executions=1
+[app_server]
+socket_path={}
+history_namespace="profiles"
+[projects.demo]
+repositories=[{}]
+[projects.demo.workers.leader.codex.subagents.scout]
+description="Review independently"
+model="worker-model"
+service_tier="priority"
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let initialize = receive(&mut socket, "initialize").await;
+        send(&mut socket, json!({"id":initialize["id"],"result":{"codexHome":"/tmp","userAgent":"codex/0.174.0"}})).await;
+        receive(&mut socket, "initialized").await;
+        send_profile_catalog(&mut socket).await;
+    });
+    let output = fixture
+        .cli(&[
+            "runtime",
+            "check",
+            "--project",
+            "demo",
+            "--config",
+            conf.to_str().unwrap(),
+        ])
+        .await;
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reason = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "codex_profile")
+        .unwrap()["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("Worker leader")
+            && reason.contains("subagent scout")
+            && reason.contains("service_tier"),
+        "{report}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn effective_config_is_available_before_connecting_to_codex() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("effective.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[runtime]
+max_active_executions = 2
+timeout_seconds = 180
+[app_server]
+socket_path = {}
+history_namespace = "effective"
+[app_server.codex_defaults]
+model = "inherited-model"
+[projects.demo]
+repositories = [{}]
+[projects.demo.workers.default]
+writer = false
+[projects.demo.workers.default.codex]
+model = "chosen-model"
+[projects.demo.workers.other]
+"#,
+            json!(fixture.socket),
+            json!(fixture.repo)
+        ),
+    )
+    .unwrap();
+    let output = fixture
+        .cli(&[
+            "runtime",
+            "check",
+            "--project",
+            "demo",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .await;
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let effective = &report["effective_config"];
+    assert_eq!(effective["activation"], "on_runtime_start");
+    assert_eq!(
+        effective["runtime"]["timeout_seconds"],
+        json!({"value":180,"source":"runtime"})
+    );
+    assert_eq!(
+        effective["runtime"]["min_settlement_free_bytes"]["source"],
+        "built_in_default"
+    );
+    assert_eq!(
+        effective["workers"]["default"]["writer"],
+        json!({"value":false,"source":"worker"})
+    );
+    assert_eq!(
+        effective["workers"]["default"]["codex"]["model"],
+        json!({"value":"chosen-model","source":"worker"})
+    );
+    assert_eq!(
+        effective["workers"]["other"]["codex"]["model"],
+        json!({"value":"inherited-model","source":"app_server_defaults"})
+    );
+    assert_eq!(
+        effective["workers"]["other"]["codex"]["service_tier"],
+        json!({"value":null,"source":"codex_default"})
+    );
+    assert!(!fixture.state.join("runtime.db").exists());
+}
+
+#[tokio::test]
+async fn tightened_worker_authorization_leaves_existing_task_queued() {
+    let fixture = Fixture::new();
+    let conf = fixture.root.join("policy.toml");
+    let base = format!(
+        r#"
+[runtime]
+max_active_executions = 1
+[app_server]
+socket_path = {}
+history_namespace = "policy"
+[projects.default]
+repositories = [{}]
+[projects.default.workers.default]
+"#,
+        json!(fixture.socket),
+        json!(fixture.repo)
+    );
+    fs::write(&conf, &base).unwrap();
+    let spec_file = fixture.root.join("interactive.json");
+    let mut spec = fixture.spec("previous-policy");
+    spec["interactive"] = json!(true);
+    fs::write(&spec_file, spec.to_string()).unwrap();
+    let config = conf.to_str().unwrap();
+    let submit = [
+        "task",
+        "submit",
+        "--config",
+        config,
+        "--spec",
+        spec_file.to_str().unwrap(),
+    ];
+    let accepted = json_output(fixture.cli(&submit).await);
+    let id = text(&accepted, "task_id");
+
+    fs::write(
+        &conf,
+        format!("{base}\nallow_interactive = false\nallowed_task_modes = [\"cli_rsi\"]\n"),
+    )
+    .unwrap();
+    spec["idempotency_key"] = json!("new-policy");
+    fs::write(&spec_file, spec.to_string()).unwrap();
+    let denied = fixture.cli(&submit).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("does not allow interactive tasks"));
+
+    let mut service = fixture
+        .command()
+        .args(["runtime", "serve", "--config", config])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = json_output(fixture.cli(&["task", "status", id]).await);
+        if status["attention"] == json!(["project_policy_changed"]) {
+            assert_eq!(status["status"], "queued");
+            assert!(status["thread_id"].is_null());
+            assert!(!fixture.worktree(id).exists());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    service.kill().await.unwrap();
+}

@@ -26,6 +26,10 @@
 
 `task.execution` 可展开待结算原因，如仍缺工具停止证据或正在重试 Artifact 登记。终态原因使用稳定的 `reason_code`，例如 `native_failed`、`native_interrupted`、`required_artifact_missing`、`required_artifact_invalid` 或 `canceled_by_request`。原因详情关联相应动作或证据。
 
+使用 Runtime 的 Codex Worker 配置派发后，`task.execution` 返回 `codex_profile`。其中 `requested` 是请求设置，`thread_confirmed` 来自 App Server 的线程回执，`subagents` 和 `role_revisions` 是注册的角色设置及其版本。子角色配置不表示角色已被使用。旧记录缺省该字段，恢复或变更配置时也沿用原快照。
+
+驻留 Runtime 首次派发的任务通过 `task.execution` 返回 `execution_policy`，包含派发时权限和等待时限、项目上下文与 Worker 指令的路径和 SHA-256。正文存入私有恢复记录。配置变更或断线恢复后仍可查询原快照。旧记录缺省该字段。
+
 ## 2. 搜索与分页
 
 | 条件 | 首版语义 |

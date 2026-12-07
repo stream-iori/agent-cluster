@@ -6,7 +6,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use crate::{codex::Codex, config::Config, store::Store};
+use crate::{
+    codex::Codex,
+    config::{Config, ProjectConfig},
+    store::Store,
+};
 
 pub(crate) async fn run(state: &Path, path: &Path, project: &str) -> Value {
     let mut checks = Vec::new();
@@ -20,7 +24,7 @@ pub(crate) async fn run(state: &Path, path: &Path, project: &str) -> Value {
     let selected = config.projects.get(project);
     checks.push(if let Some(project)=selected {
         ok("project",json!({"repositories":project.repositories,"workers":project.workers.iter().map(|(name,policy)|
-            json!({"id":name,"writer":policy.writer,"writer_paths":policy.writer_paths})).collect::<Vec<_>>() }))
+            json!({"id":name,"writer":policy.writer(),"writer_paths":policy.writer_paths()})).collect::<Vec<_>>() }))
     }else{failed("project",anyhow::anyhow!("unknown project"))});
     let parent = match state_location(state) {
         Ok(location) => {
@@ -32,33 +36,39 @@ pub(crate) async fn run(state: &Path, path: &Path, project: &str) -> Value {
             None
         }
     };
-    let backend = tokio::time::timeout(Duration::from_secs(5), async {
-        let socket = super::private_socket(&config.app_server.socket_path)?;
-        let client = Codex::connect(&socket, false).await?;
-        let home = client
-            .codex_home
-            .as_deref()
-            .context("App Server did not report its history home")?;
-        if state.join("runtime.db").is_file() {
-            let store = Store::open_read_only(state)?;
-            ensure!(!store.is_quarantined(), "restored state is quarantined");
-            if let Some(expected) = store.backend_home(&config.app_server.history_namespace)? {
-                ensure!(
-                    expected == home,
-                    "App Server history home differs from the recorded namespace"
-                );
+    let backend = tokio::time::timeout(
+        Duration::from_secs(config.app_server.check_connect_seconds()),
+        async {
+            let socket = super::private_socket(&config.app_server.socket_path)?;
+            let client = Codex::connect(&socket, false).await?;
+            let home = client
+                .codex_home
+                .as_deref()
+                .context("App Server did not report its history home")?;
+            if state.join("runtime.db").is_file() {
+                let store = Store::open_read_only(state)?;
+                ensure!(!store.is_quarantined(), "restored state is quarantined");
+                if let Some(expected) = store.backend_home(&config.app_server.history_namespace)? {
+                    ensure!(
+                        expected == home,
+                        "App Server history home differs from the recorded namespace"
+                    );
+                }
             }
-        }
-        Ok::<_, anyhow::Error>(client)
-    })
+            Ok::<_, anyhow::Error>(client)
+        },
+    )
     .await;
     let history = match backend {
-        Ok(Ok(client)) => {
+        Ok(Ok(mut client)) => {
             checks.push(ok(
                 "app_server",
                 json!({"user_agent":client.user_agent,"platform_os":client.platform_os,
                 "namespace":config.app_server.history_namespace,"history_home":client.codex_home}),
             ));
+            if let Some(project) = selected {
+                check_codex_profiles(&config, project, &mut client, &mut checks).await;
+            }
             client.codex_home
         }
         Ok(Err(error)) => {
@@ -72,7 +82,7 @@ pub(crate) async fn run(state: &Path, path: &Path, project: &str) -> Value {
     };
     if let Some(parent) = parent {
         let result = (|| {
-            let minimum = config.runtime.min_settlement_free_bytes;
+            let minimum = config.runtime.min_settlement_free_bytes();
             let state_bytes = super::capacity::available_bytes(&parent)?;
             let history_bytes = history
                 .as_deref()
@@ -91,7 +101,49 @@ pub(crate) async fn run(state: &Path, path: &Path, project: &str) -> Value {
             Err(error) => failed("capacity", error),
         });
     }
-    report(project, checks)
+    let mut report = report(project, checks);
+    if let Some(selected) = selected {
+        report["effective_config"] = config.effective_config(selected);
+    }
+    report
+}
+
+async fn check_codex_profiles(
+    config: &Config,
+    project: &ProjectConfig,
+    client: &mut Codex,
+    checks: &mut Vec<Value>,
+) {
+    let mut catalog = None;
+    for (worker, policy) in &project.workers {
+        let result: Result<_> = async {
+            let profile = config.execution_profile(policy)?;
+            if profile.is_empty() {
+                return Ok(None);
+            }
+            if catalog.is_none() {
+                catalog = Some(
+                    tokio::time::timeout(Duration::from_secs(5), client.model_catalog()).await??,
+                );
+            }
+            if let Some(models) = &catalog {
+                profile.validate_catalog(models, client.user_agent.as_deref())?;
+            }
+            Ok(Some(profile))
+        }
+        .await;
+        match result {
+            Ok(Some(profile)) => checks.push(ok(
+                "codex_profile",
+                json!({"worker_id": worker, "requested": profile}),
+            )),
+            Ok(None) => {}
+            Err(error) => checks.push(failed(
+                "codex_profile",
+                error.context(format!("Worker {worker}")),
+            )),
+        }
+    }
 }
 
 fn state_location(state: &Path) -> Result<PathBuf> {

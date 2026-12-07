@@ -194,19 +194,31 @@ fn disposable_live_acceptance() -> Result<()> {
     let config = root.join("runtime.toml");
     let state = root.join("state");
     fs::write(
+        root.join("project.md"),
+        "Use the repository's existing naming and formatting.",
+    )?;
+    fs::write(
         &config,
         format!(
             r#"
 [runtime]
 max_active_executions=3
+recovery_timeout_seconds=120
 [app_server]
 socket_path={}
 history_namespace="acceptance"
+connect_timeout_seconds=5
 [projects.code]
 repositories=[{}]
+context_file="project.md"
 [projects.code.workers.left]
 writer=true
 writer_paths=["output.rs","old.txt","docs.txt"]
+allowed_task_modes=["repo_change"]
+allow_interactive=false
+timeout_seconds=150
+[projects.code.workers.left.codex]
+service_tier="default"
 [projects.code.workers.right]
 writer=true
 writer_paths=["tests.txt"]
@@ -249,6 +261,14 @@ repositories=[{}]
         "code",
     ])?;
     ensure!(preflight["ok"] == true, "{preflight}");
+    let effective = &preflight["effective_config"];
+    ensure!(
+        effective["workers"]["left"]["timeout_seconds"] == json!({"value":150,"source":"worker"})
+            && effective["workers"]["left"]["allowed_task_modes"]["value"]
+                == json!(["repo_change"])
+            && effective["context_file"]["sha256"].is_string(),
+        "missing Worker policy in preflight: {effective}"
+    );
     let log = File::create(root.join("runtime.log"))?;
     let _runtime = OwnedProcess(
         Command::new(BIN)
@@ -278,6 +298,20 @@ repositories=[{}]
     ])?;
     let first = run.completed(&a)?;
     let second = run.completed(&b)?;
+    let policy = &first["execution_policy"];
+    ensure!(
+        policy["timeout_seconds"] == 150
+            && policy["recovery_timeout_seconds"] == 120
+            && policy["connect_timeout_seconds"] == 5
+            && policy["project_context"] == effective["context_file"],
+        "missing saved policy from the real Writer dispatch: {policy}"
+    );
+    let profile = &first["codex_profile"];
+    ensure!(
+        profile["requested"]["service_tier"] == "default"
+            && profile["thread_confirmed"]["model"].is_string(),
+        "missing Codex settings from the real Writer dispatch: {profile}"
+    );
     let started = |detail: &Value| detail["task"]["started_at_ms"].as_i64().unwrap_or(i64::MAX);
     let ended = |detail: &Value| detail["task"]["finished_at_ms"].as_i64().unwrap_or(0);
     ensure!(

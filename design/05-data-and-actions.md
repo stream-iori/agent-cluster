@@ -68,6 +68,20 @@ workspace_policy = "isolated_worktree"
 
 Worker 一次一个 Task 是不变量，不提供可调到大于 1 的选项。Worker 可按需装载任务会话，App Server 由独立服务管理。
 
+### Codex 模型配置
+
+现行 CLI 配置使用 `[app_server.codex_defaults]` 和 `[projects.<project>.workers.<worker>.codex]`。逐字段解析 `model`、`reasoning_effort` 和 `service_tier`，优先级依次为 Worker、Runtime 为 App Server 声明的默认值及 Codex 自身默认值。作为受管 Worker 的 Leader 也有自己的配置。
+
+`[projects.<project>.workers.<worker>.codex.subagents.<role>]` 声明父 Worker 的命名角色。适配器把模型设置和角色描述传给 Codex，角色 TOML 以内容摘要版本化保留于私有状态目录。配置读取和派发验证失败时保留原任务记录。首次发送轮次前，把任务实际采用的设置和角色版本写入恢复记录。 [协议边界](08-codex-app-server-contract.md)
+
+### 驻留 Runtime 的生效配置
+
+`runtime check` 的 `effective_config` 展示配置文件在下一次启动所采用的配置和字段来源。后端不可用时仍返回本地视图。项目上下文 `context_file` 与 Worker 的 `instructions_file` 由 Runtime 启动时读取，相对路径以配置文件所在目录为基准。
+
+Worker 的 `allowed_task_modes` 和 `allow_interactive` 与现有仓库、Writer 和写路径授权共同约束受理与首次派发。收紧配置后，超出授权的队列项保留并显示等待原因。带版本的上下文文本作为任务输入，操作权限由后端沙箱和 Runtime 授权维护。
+
+Worker 的 `timeout_seconds` 覆盖 Runtime 执行等待。Runtime 的 `recovery_timeout_seconds` 限制单次自动对账，默认使用 Runtime 执行等待。`app_server.connect_timeout_seconds` 可覆盖各握手入口的默认时限。派发事务保存有效授权、超时、上下文正文及摘要。后续配置只用于首次派发，已在途任务用保存的时限接回原轮次。 [执行查询](09-runtime-queries.md)
+
 ### 有效配置的优先规则
 
 1. Project 首次创建时，goal/原则等用配置初始化，记录来源 digest。

@@ -10,12 +10,41 @@ use crate::workspace::Workspace;
 
 use super::{CONTROL_TIMEOUT, private_socket, settlement, turn};
 
+pub(crate) enum RecoveryWait {
+    Foreground(Duration),
+    Resident { seconds: u64, connect_seconds: u64 },
+}
+
+impl RecoveryWait {
+    fn for_record(self, saved: &RecoveryContext) -> (Duration, Duration) {
+        match self {
+            Self::Foreground(wait) => (wait, CONTROL_TIMEOUT),
+            Self::Resident {
+                seconds,
+                connect_seconds,
+            } => {
+                let (wait, connect) =
+                    saved
+                        .execution_policy
+                        .as_ref()
+                        .map_or((seconds, connect_seconds), |policy| {
+                            (
+                                policy.recovery_timeout_seconds,
+                                policy.recovery_connect_timeout_seconds,
+                            )
+                        });
+                (Duration::from_secs(wait), Duration::from_secs(connect))
+            }
+        }
+    }
+}
+
 pub(crate) async fn recover(
     store: &mut Store,
     task_id: &str,
     socket: &Path,
     namespace: &str,
-    turn_timeout: Duration,
+    wait: RecoveryWait,
 ) -> Result<TaskStatus> {
     let task = store.task(task_id)?;
     if task.phase == "queued" {
@@ -52,7 +81,7 @@ pub(crate) async fn recover(
                 "History namespace differs from the recorded task",
             )?;
         } else {
-            reattach(store, &task, socket, saved, turn_timeout).await?;
+            reattach(store, &task, socket, saved, wait).await?;
         }
     } else {
         store.hold(
@@ -70,7 +99,7 @@ async fn reattach(
     task: &RecordedTask,
     socket: &Path,
     saved: RecoveryContext,
-    wait: Duration,
+    wait: RecoveryWait,
 ) -> Result<()> {
     let task_id = &task.view.task_id;
     let thread = task
@@ -87,9 +116,10 @@ async fn reattach(
             "Worktree differs from the recorded task",
         );
     }
+    let (wait, connect) = wait.for_record(&saved);
     let result = timeout(
         wait,
-        observe_original_turn(store, task, socket, thread, &saved),
+        observe_original_turn(store, task, socket, thread, &saved, connect),
     )
     .await;
     turn::close_pending_controls(store, task_id, result.as_ref().is_ok_and(Result::is_ok))?;
@@ -102,10 +132,11 @@ async fn observe_original_turn(
     socket: &Path,
     thread: &str,
     saved: &RecoveryContext,
+    connect: Duration,
 ) -> Result<CompletedTurn> {
     let task_id = &task.view.task_id;
     let socket = private_socket(socket)?;
-    let mut codex = timeout(CONTROL_TIMEOUT, Codex::connect(&socket, saved.interactive)).await??;
+    let mut codex = timeout(connect, Codex::connect(&socket, saved.interactive)).await??;
     ensure!(
         codex.codex_home.as_ref() == Some(&saved.codex_home),
         "Codex history home differs from the recorded task"
@@ -327,7 +358,7 @@ pub(crate) async fn reconcile_restored(
         ensure!(saved.namespace==config.app_server.history_namespace,"history namespace differs");
         let thread=task.view.thread_id.as_deref().context("snapshot contains no native thread")?;
         let socket=private_socket(&config.app_server.socket_path)?;
-        let mut client=Codex::connect(&socket,false).await?;
+        let mut client=timeout(Duration::from_secs(config.app_server.recovery_connect_seconds()),Codex::connect(&socket,false)).await??;
         ensure!(client.codex_home.as_ref()==Some(&saved.codex_home),"history home differs");
         client.inspect_thread(thread,&saved.workspace).await?;
         let turn=if let Some(id)=task.view.turn_id.clone(){id}else {

@@ -11,7 +11,9 @@ use crate::codex::Codex;
 use crate::config::Config;
 use crate::store::{Store, execution_mode};
 
-use super::{execute, private_socket, recover, settle_unsent_cancel};
+use super::{
+    ExecutionSettings, RecoveryWait, execute, private_socket, recover, settle_unsent_cancel,
+};
 
 pub(crate) async fn serve(state: &Path, config: Config) -> Result<()> {
     let store = Store::open(state)?;
@@ -69,12 +71,15 @@ async fn drive(state: &Path, config: &Config, id: &str) -> Result<()> {
     }
     let socket = &config.app_server.socket_path;
     let namespace = &config.app_server.history_namespace;
-    let turn_timeout = Duration::from_secs(config.runtime.timeout_seconds);
     let can_restart_preparation = task.phase == "preparing"
         && matches!(std::fs::symlink_metadata(state.join("worktrees").join(id)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     if task.phase != "queued" && !can_restart_preparation {
-        recover(&mut store, id, socket, namespace, turn_timeout).await?;
+        let wait = RecoveryWait::Resident {
+            seconds: config.runtime.recovery_timeout_seconds(),
+            connect_seconds: config.app_server.recovery_connect_seconds(),
+        };
+        recover(&mut store, id, socket, namespace, wait).await?;
         return Ok(());
     }
 
@@ -89,7 +94,7 @@ async fn drive(state: &Path, config: &Config, id: &str) -> Result<()> {
     let connected = async {
         let socket = private_socket(socket)?;
         let client = timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(config.app_server.dispatch_connect_seconds()),
             Codex::connect(&socket, spec.interactive),
         )
         .await??;
@@ -112,10 +117,31 @@ async fn drive(state: &Path, config: &Config, id: &str) -> Result<()> {
             return Ok(());
         }
     };
+    let project = &config.projects[&task.view.project_id];
+    let worker = &project.workers[&task.view.worker_id];
+    let profile = config.execution_profile(worker)?;
+    let mut client = client;
+    if !profile.is_empty() {
+        let models = timeout(Duration::from_secs(5), client.model_catalog()).await;
+        let models = match models {
+            Ok(Ok(models)) => models,
+            Ok(Err(error)) => return store.hold(id, "backend_unavailable", &format!("{error:#}")),
+            Err(_) => {
+                return store.hold(id, "backend_unavailable", "Codex model catalog timed out");
+            }
+        };
+        if let Err(error) = profile.validate_catalog(&models, client.user_agent.as_deref()) {
+            return store.hold(
+                id,
+                "model_configuration",
+                &format!("Worker {}: {error:#}", task.view.worker_id),
+            );
+        }
+    }
     match super::capacity::check(
         &store,
         client.codex_home.as_deref(),
-        config.runtime.min_settlement_free_bytes,
+        config.runtime.min_settlement_free_bytes(),
     ) {
         Ok(true) => {}
         Ok(false) => {
@@ -148,14 +174,21 @@ async fn drive(state: &Path, config: &Config, id: &str) -> Result<()> {
     if store.task(id)?.view.finished_at_ms.is_some() {
         return Ok(());
     }
+    let policy = config.execution_policy(project, worker);
     execute(
         &mut store,
         id,
         &spec,
-        &socket,
-        namespace,
-        turn_timeout,
+        super::ExecutionTarget {
+            socket: &socket,
+            namespace,
+            wait: Duration::from_secs(policy.timeout_seconds),
+        },
         Some(client),
+        ExecutionSettings {
+            profile,
+            policy: Some(policy),
+        },
     )
     .await
 }

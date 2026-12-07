@@ -56,7 +56,7 @@ pub(crate) fn status(store: &Store, config: &Config) -> Result<Value> {
         .as_ref()
         .err()
         .map(|error| format!("{error:#}"));
-    let minimum = config.runtime.min_settlement_free_bytes;
+    let minimum = config.runtime.min_settlement_free_bytes();
     let pressure = [state, worktrees, artifacts]
         .into_iter()
         .any(|free| free < minimum)

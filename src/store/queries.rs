@@ -185,10 +185,22 @@ impl Store {
         )
         .collect::<Vec<_>>();
         let status = self.status(id)?;
-        let result = json!({"task":status,"phase":task.phase,"repository":task.repo,
+        let mut result = json!({"task":status,"phase":task.phase,"repository":task.repo,
             "base_commit":task.base_commit,"mode":spec["mode"].as_str().unwrap_or("cli_rsi"),"write_paths":spec["write_paths"],"goal":spec["goal"],"scope":spec["scope"],
             "input_artifacts":input_artifacts,"output_artifacts":self.artifacts(id)?,
             "steer_actions":self.steers(id)?,"input_requests":self.list_requests(id,false)?,"approvals":self.list_requests(id,true)?});
+        let has_recovery: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_recovery')",
+            [], |row| row.get(0),
+        )?;
+        if has_recovery && let Some(context) = self.recovery_context(id)? {
+            if let Some(profile) = context.codex_profile {
+                result["codex_profile"] = profile;
+            }
+            if let Some(policy) = context.execution_policy {
+                result["execution_policy"] = policy.report();
+            }
+        }
         snapshot.commit()?;
         Ok(result)
     }

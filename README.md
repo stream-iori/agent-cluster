@@ -114,6 +114,60 @@ agent-cluster --state "$cluster_demo_dir/state" task execution TASK_ID
 
 以 `next_cursor` 原值调用 `--cursor` 读取下一页，沿用其余筛选条件。时间筛选用 UTC 毫秒 `--submitted-from-ms` 和 `--submitted-before-ms`，分别包含下界和排除上界。任务、产物、问题和审批查询直接读本地 SQLite，App Server 退出后仍能读已登记数据。时间戳来自 Runtime 提交和观察，任务历时覆盖排队到结算。
 
+### 查看生效配置与限制 Worker
+
+`runtime check --config runtime.toml --project demo` 的 `effective_config` 显示该配置下次启动时采用的仓库、Worker 授权、模型和限额，并标明取值来源。App Server 离线时仍返回这些值及连接失败原因。实际模型以派发回执中的设置为准。
+
+下面是可加入现有配置的字段。两份文本文件的相对路径从配置文件所在目录起算。
+
+```toml
+[runtime]
+timeout_seconds = 180
+recovery_timeout_seconds = 90
+
+[app_server]
+connect_timeout_seconds = 5
+
+[projects.demo]
+context_file = "project.md"
+
+[projects.demo.workers.reviewer]
+allowed_task_modes = ["repo_review"]
+allow_interactive = false
+instructions_file = "reviewer.md"
+timeout_seconds = 120
+```
+
+`allowed_task_modes` 可使用 `cli_rsi`、`repo_change`、`repo_review`。省略任务模式和交互字段时沿用原授权。仓库、Writer 和写路径约束一起检查。规则收紧后，超出新授权的排队任务显示 `project_policy_changed`。
+
+执行超时表示 Runtime 停止本次等待并开始对账原轮次。恢复超时限制单次自动对账，默认使用 Runtime 的执行超时值。连接超时可单独设置，省略时首次连接、预检和恢复分别使用原有的 3、5、30 秒。三个超时范围均为 1 到 3600 秒。
+
+Runtime 启动时读取配置和上下文文件。重启后新派发使用更新后的设置，原轮次恢复沿用执行快照。`task execution` 的 `execution_policy` 显示当时的权限、超时及文本摘要。前台命令的等待仍由其 CLI 参数指定。
+
+### 为 Leader、Worker 和 Subagent 选择模型
+
+在 Runtime 的配置文件里为每个受管 Worker 设置 `codex`。Leader 由 Runtime 派发时，像下面这样添加一个独立的 Worker。外部 Leader 使用它自己的 Codex 配置。
+
+```toml
+[app_server.codex_defaults]
+service_tier = "default"
+
+[projects.demo.workers.leader.codex]
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+
+[projects.demo.workers.leader.codex.subagents.change-review]
+description = "审查变更并报告发现"
+model = "gpt-6.2-sol"
+reasoning_effort = "medium"
+```
+
+Worker 的设置逐字段覆盖 `app_server.codex_defaults`，未填写的字段由 Codex 自身配置决定。使用 `runtime check --config runtime.toml --project demo` 检查当前 App Server 模型目录，模型、推理强度和档位必须由该部署支持。
+
+父 Agent 可以按名称委派给配置中的原生子角色。原生角色单独的 `service_tier` 只有在后端验证覆盖生效后才开放。当前没有通过验证的组合，显式填写会在预检和派发前报告不支持。需要独立指定档位的工作可以提交给单独的 Runtime Worker。
+
+`task execution` 的 `codex_profile` 显示当时的主 Agent 请求参数、已确认的线程配置及子角色版本。重新启动 Runtime 后，新派发使用新配置，原轮次恢复沿用已有记录。前台 `task run` 使用 Codex 自身配置。
+
 ### 用公开 CLI 接续参考扩展
 
 ```sh
@@ -194,7 +248,7 @@ just verify
 just verify-live
 ```
 
-默认验收运行格式、Clippy 和模拟协议测试。真实模式需要已登录的 Codex CLI，会启动属于验收的独立 App Server 和 Runtime，在临时目录中运行并输出验收报告路径。报告包含预检、版本、Task、Turn、Artifact ID，以及沙箱和离线审批的观测结果。审批矩阵仍有待核实时，报告的 `release_ready` 为 `false`。
+默认验收检查格式、运行 Clippy、单测和集成测试。真实验收需要已登录的 Codex CLI，会启动本机独立 App Server 和 Runtime，在临时目录中跑仓库交接与 RSI 场景。报告包含预检、版本、Task、Turn、Artifact ID，以及沙箱和离线审批的观测结果。审批矩阵仍有待核实时，报告的 `release_ready` 为 `false`。
 
 ## 日常开发
 
@@ -206,7 +260,10 @@ just verify-live
 | `just check` | 快速检查所有构建目标 |
 | `just fmt` | 格式化 Rust 代码 |
 | `just lint` | 运行 Clippy，警告视为错误 |
-| `just test` | 运行默认测试 |
+| `just test-unit` | 运行纯逻辑测试，例如 Writer 停写证据判断和 RSI 评测规则 |
+| `just test-integration` | 运行真实 SQLite、Git 和 CLI 集成测试，Codex 协议使用本地 mock |
+| `just test-e2e` | 单独运行少量真实场景，使用本机 Codex App Server 和已登录账号 |
+| `just test` | 运行单测与集成测试 |
 | `just verify` | 检查格式、运行 Clippy 和默认测试 |
 | `just verify-live` | 完成默认验收后运行真实 Codex App Server 测试 |
 

@@ -91,3 +91,10 @@ App Server 由独立服务管理，Rust Runtime 只管理自己的连接。配�
 执行中的输入回到同一 Turn。`turn/steer` 用于普通补话，`approval.respond` 用于工具和权限审批。`serverRequest/resolved` 表示该请求已关闭，也可能由轮次结束或中断触发。答案是否已发送、是否有后端采纳证据分别记录。[输入请求协议](https://learn.chatgpt.com/docs/app-server#toolrequestuserinput)
 
 以部署版 schema 和测试确认请求是否阻塞。官方测试覆盖 Plan 模式下的阻塞输入，也覆盖开启对应特性后的 Default 模式非阻塞输入。业务要求回答后才能开工，而所用模式无法保证原 Turn 等待时，可让首个 Task 按约定的 `outputSchema` 产出选项 Artifact。调用方取得用户答案后，提交引用该产物和答案的新 Task。[官方往返测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/request_user_input.rs)
+
+
+## Worker 模型与原生子角色
+
+- 主 Agent 的模型和线程档位使用 `thread/start.model` 和 `thread/start.serviceTier`。推理强度通过 `thread/start.config.model_reasoning_effort` 以及 `turn/start.effort` 传递，只读交互 Plan 也传入同一强度。预检和首次派发使用 `model/list` 核对组合。
+- 原生角色通过 `thread/start.config.agents` 和版本化的角色文件注册。父 Agent 使用原生委派工具选择角色，子角色保留父级权限。
+- 独立子角色档位需要观察仅指定角色后的实际模型请求。使用本地模型接口探针时，Codex 0.174.0 的子请求采用了角色指定的 `gpt-6-luna` 和 `low`，仅选择角色时请求未携带所配的 `priority`。打开单次委派覆盖并显式传入 `service_tier` 后，子请求才携带该档位。因此现阶段阻止这类配置派发。模型目录中列出某个档位仅说明模型可选该档位。

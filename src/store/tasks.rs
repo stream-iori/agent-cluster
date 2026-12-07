@@ -63,6 +63,10 @@ pub(crate) struct RecoveryContext {
     pub writer: bool,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_profile: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_policy: Option<crate::config::ExecutionPolicy>,
 }
 
 impl Store {

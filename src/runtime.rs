@@ -11,7 +11,7 @@ mod turn;
 pub(crate) use supervisor::serve;
 
 pub(crate) use self::capacity::status as capacity_status;
-pub(crate) use self::recovery::{reconcile_restored, recover};
+pub(crate) use self::recovery::{RecoveryWait, reconcile_restored, recover};
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use serde_json::json;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::codex::{Codex, StartedTurn, Thread, TurnOptions};
+use crate::codex::{Codex, StartedTurn, Thread, ThreadOptions, TurnOptions};
+use crate::config::{ExecutionPolicy, ExecutionProfile};
 use crate::contracts::{TaskSpec, sha256};
 use crate::store::{RecordedTask, RecoveryContext, Store, TaskStatus};
 use crate::workspace::Workspace;
@@ -81,31 +83,53 @@ pub async fn run(
         store,
         &task_id,
         spec,
-        &socket,
-        namespace,
-        turn_timeout,
+        ExecutionTarget {
+            socket: &socket,
+            namespace,
+            wait: turn_timeout,
+        },
         None,
+        ExecutionSettings::default(),
     )
     .await?;
     Ok(store.task(&task_id)?.view)
+}
+
+struct ExecutionTarget<'a> {
+    socket: &'a Path,
+    namespace: &'a str,
+    wait: Duration,
+}
+
+#[derive(Default)]
+struct ExecutionSettings {
+    profile: ExecutionProfile,
+    policy: Option<ExecutionPolicy>,
 }
 
 async fn execute(
     store: &mut Store,
     task_id: &str,
     spec: &TaskSpec,
-    socket: &Path,
-    namespace: &str,
-    turn_timeout: Duration,
+    target: ExecutionTarget<'_>,
     connected: Option<Codex>,
+    settings: ExecutionSettings,
 ) -> Result<()> {
-    let prepared = match task::prepare(store, task_id, spec) {
+    let mut prepared = match task::prepare(store, task_id, spec) {
         Ok(prepared) => prepared,
         Err(error) => return store.fail(task_id, &format!("Preparation failed: {error:#}"), None),
     };
+    if let Some(policy) = &settings.policy {
+        policy.append_context(&mut prepared.prompt);
+    }
     let mut codex = match connected {
         Some(codex) => codex,
-        None => match timeout(CONTROL_TIMEOUT, Codex::connect(socket, spec.interactive)).await {
+        None => match timeout(
+            CONTROL_TIMEOUT,
+            Codex::connect(target.socket, spec.interactive),
+        )
+        .await
+        {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => {
                 return store.fail(task_id, &format!("Connection failed: {error:#}"), None);
@@ -113,16 +137,8 @@ async fn execute(
             Err(_) => return store.fail(task_id, "App Server handshake timed out", None),
         },
     };
-    let Some(dispatched) = dispatch(
-        store,
-        task_id,
-        &mut codex,
-        spec,
-        namespace,
-        prepared,
-        turn_timeout,
-    )
-    .await?
+    let Some(dispatched) =
+        dispatch(store, task_id, &mut codex, spec, target, prepared, settings).await?
     else {
         return Ok(());
     };
@@ -166,10 +182,11 @@ async fn dispatch(
     task_id: &str,
     codex: &mut Codex,
     spec: &TaskSpec,
-    namespace: &str,
+    target: ExecutionTarget<'_>,
     prepared: PreparedTask,
-    turn_timeout: Duration,
+    settings: ExecutionSettings,
 ) -> Result<Option<DispatchedTask>> {
+    let ExecutionSettings { profile, policy } = settings;
     let PreparedTask {
         workspace,
         baseline,
@@ -188,27 +205,70 @@ async fn dispatch(
         WorkspaceBaseline::CliFiles(files) => (Some(files), None),
         WorkspaceBaseline::Repository(snapshot) => (None, Some(snapshot)),
     };
-    let recovery = RecoveryContext {
-        namespace: namespace.to_owned(),
+    let mut recovery = RecoveryContext {
+        namespace: target.namespace.to_owned(),
         codex_home,
         workspace: workspace.path.clone(),
         before,
         repo_before,
         writer: spec.writer,
         interactive: spec.interactive,
+        codex_profile: None,
+        execution_policy: policy,
     };
-    let Some(thread) = create_task_thread(
-        store,
-        task_id,
-        codex,
-        &workspace,
-        spec.writer,
-        spec.interactive,
-    )
-    .await?
-    else {
+    let (roles, revisions) = match profile.materialize_roles(store.root()) {
+        Ok(roles) => roles,
+        Err(error) => {
+            return store
+                .fail(
+                    task_id,
+                    &format!("Codex role preparation failed: {error:#}"),
+                    None,
+                )
+                .map(|()| None);
+        }
+    };
+    let roles = (!profile.subagents.is_empty()).then_some(roles);
+    let requested = &profile.selection;
+    let options = ThreadOptions {
+        writer: spec.writer,
+        interactive: spec.interactive,
+        model: requested.model.as_deref(),
+        reasoning_effort: requested.reasoning_effort.as_deref(),
+        service_tier: requested.service_tier.as_deref(),
+        roles,
+    };
+    let Some(thread) = create_task_thread(store, task_id, codex, &workspace, options).await? else {
         return Ok(None);
     };
+    let settings_match = requested
+        .model
+        .as_ref()
+        .is_none_or(|value| thread.model.as_ref() == Some(value))
+        && requested
+            .reasoning_effort
+            .as_ref()
+            .is_none_or(|value| thread.reasoning_effort.as_ref() == Some(value))
+        && requested.service_tier.as_ref().is_none_or(|value| {
+            thread.service_tier.as_ref() == Some(value)
+                || (value == "default" && thread.service_tier.is_none())
+        });
+    if !settings_match {
+        store.fail(
+            task_id,
+            "App Server did not confirm the requested Codex model settings",
+            None,
+        )?;
+        return Ok(None);
+    }
+    if !profile.is_empty() {
+        recovery.codex_profile = Some(json!({
+            "requested": profile.selection,
+            "thread_confirmed": {"model":thread.model, "reasoning_effort":thread.reasoning_effort, "service_tier":thread.service_tier},
+            "subagents":profile.subagents,
+            "role_revisions":revisions,
+        }));
+    }
     let message_id = uuid::Uuid::new_v4().to_string();
     // Recovery uses this ID to find the original turn if the start acknowledgement is lost.
     if !store.start_dispatch(task_id, &recovery, &message_id)? {
@@ -216,11 +276,12 @@ async fn dispatch(
         return Ok(None);
     }
 
-    let deadline = Instant::now() + turn_timeout;
+    let deadline = Instant::now() + target.wait;
     let options = TurnOptions {
         writer: spec.writer,
         interactive: spec.interactive,
         output_schema: kind.output_schema(),
+        reasoning_effort: profile.selection.reasoning_effort.clone(),
     };
     let started = match timeout_at(
         deadline,
@@ -257,13 +318,12 @@ async fn create_task_thread(
     task_id: &str,
     codex: &mut Codex,
     workspace: &Workspace,
-    writer: bool,
-    interactive: bool,
+    options: ThreadOptions<'_>,
 ) -> Result<Option<Thread>> {
     store.start_thread_creation(task_id, &workspace.repo)?;
     let thread = match timeout(
         CONTROL_TIMEOUT,
-        codex.create_thread(&workspace.path, writer, interactive),
+        codex.create_thread(&workspace.path, options),
     )
     .await
     {
